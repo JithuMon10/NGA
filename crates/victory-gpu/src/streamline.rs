@@ -2283,6 +2283,11 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
+    let first_dlss_vram = if calls.last.is_none() {
+        crate::host::host().and_then(|h| h.video_memory()).map(|[_, used, ..]| used)
+    } else {
+        None
+    };
     // SAFETY: filled options for our viewport.
     let code = unsafe { set_options(&viewport, &options) };
     if code != 0 {
@@ -2323,6 +2328,14 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
+    if let Some(before) = first_dlss_vram
+        && let Some([_, after, ..]) = crate::host::host().and_then(|h| h.video_memory())
+    {
+        crate::governor::set_features(true, calls.framegen_on);
+        if after > before {
+            crate::governor::record_dlss_delta(after - before);
+        }
+    }
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -2734,6 +2747,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         set_reflex(functions, wanted != 0);
         calls.reflex_on = wanted != 0;
     }
+    crate::governor::set_features(DLSS_READY.load(Acquire), wanted != 0);
     let on = on && wanted != 0;
     let times = if on { wanted } else { 0 };
     if on != calls.framegen_on || times != calls.framegen_times {
@@ -2765,8 +2779,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
+        let fg_before = if on && !calls.framegen_on {
+            crate::host::host().and_then(|h| h.video_memory()).map(|[_, u, ..]| u)
+        } else {
+            None
+        };
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
+        if code == 0
+            && let Some(before) = fg_before
+            && let Some([_, after, ..]) = crate::host::host().and_then(|h| h.video_memory())
+            && after > before
+        {
+            crate::governor::record_fg_delta(after - before);
+        }
         tracing::info!(
             frame,
             on,

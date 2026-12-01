@@ -83,8 +83,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 /// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
 fn spare_scale() -> bool {
-    static SCALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| std::env::var_os("VICTORY_SPARE_SCALE").is_some_and(|v| v == "1"))
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| match std::env::var("VICTORY_SPARE_SCALE").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    explicit.unwrap_or_else(crate::governor::compact_defaults)
 }
 
 fn texture_spares(memory: Option<[u64; 4]>, limit: usize, ripe_ahead: Option<usize>) -> usize {

@@ -944,6 +944,14 @@ fn sweep() {
     crate::shadow::trim_snapshot_pool(pressured);
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
+    crate::governor::tick(video, now_ms());
+    if !pressured && crate::governor::current_policy().trim_spares {
+        trim_spare_uploads();
+        trim_spare_chunks();
+        crate::texback::sweep_read_backs();
+        send::trim();
+        crate::texture::trim_spare_linear();
+    }
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();
@@ -1834,6 +1842,19 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(ref a) = adapter {
+            let mut own = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: querying initial local DXGI budget for residency governor setup.
+            let budget = a
+                .QueryVideoMemoryInfo(
+                    0,
+                    windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                    &mut own,
+                )
+                .ok()
+                .map(|()| own.Budget);
+            crate::governor::init_adapter(a, budget);
+        }
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");

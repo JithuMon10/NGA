@@ -3453,7 +3453,18 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
+    let gov_soft = crate::governor::enabled()
+        .then(|| {
+            let [budget, ..] = memory?;
+            let pct = crate::governor::current_policy().soft_texture_pct;
+            Some((budget / 100 * pct).saturating_sub(crate::governor::feature_reserve_bytes() / 2))
+        })
+        .flatten();
+    let soft = match (soft_budget().or_else(|| dynamic_texture_cap(memory)), gov_soft) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let (idle_ms, most) = match soft {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let kept = soft_keep(filled, soft, (idle_ms, most));

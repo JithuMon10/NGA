@@ -1179,10 +1179,16 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// idle for a long time while every window made after them is read over the
 /// bus. One idle this long gives its room back to the next window made.
 fn card_windows_idle_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    })
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(ms) = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return ms;
+    }
+    if crate::governor::enabled() {
+        return crate::governor::current_policy().window_idle_ms;
+    }
+    0
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -9126,11 +9132,12 @@ const WINDOW: u64 = 4 << 20;
 /// window counts has shown what the finer grids give; the same memory
 /// asked for with different ranges then lies in more than one window.
 fn window() -> u64 {
-    static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *GRID.get_or_init(|| {
-        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
-    })
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    let kb = asked.or_else(|| crate::governor::compact_defaults().then_some(1024));
+    grid(kb)
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
@@ -9227,8 +9234,13 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// with a length in the same cell makes the whole cell's window, and the
 /// tail is that.
 fn tails() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| match std::env::var("VICTORY_WINDOW_TAILS").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    explicit.unwrap_or_else(crate::governor::compact_defaults)
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -9288,8 +9300,13 @@ fn fine() -> bool {
 /// same bytes: what shaders write through one reaches the other a frame
 /// late (copy back, then refresh).
 pub(crate) fn grow() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_GROW").is_some_and(|v| v == "1"))
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *SET.get_or_init(|| match std::env::var("VICTORY_WINDOW_GROW").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    explicit.unwrap_or_else(crate::governor::compact_defaults)
 }
 
 /// The steps a growing window's ends lie on: each step it grows by is a new

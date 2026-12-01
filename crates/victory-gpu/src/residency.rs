@@ -108,7 +108,9 @@ struct Pagefile {
 
 /// The system's pagefiles, from the registry (empty if it cannot be read).
 fn pagefiles() -> Vec<Pagefile> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
     let value = wide("PagingFiles");
@@ -119,7 +121,7 @@ fn pagefiles() -> Vec<Pagefile> {
             HKEY_LOCAL_MACHINE,
             key.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_MULTI_SZ,
+            RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut bytes,
@@ -135,7 +137,7 @@ fn pagefiles() -> Vec<Pagefile> {
             HKEY_LOCAL_MACHINE,
             key.as_ptr(),
             value.as_ptr(),
-            RRF_RT_REG_MULTI_SZ,
+            RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             std::ptr::null_mut(),
             buffer.as_mut_ptr().cast(),
             &mut bytes,
