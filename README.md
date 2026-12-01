@@ -1,4 +1,11 @@
-﻿# VIctory on NVIDIA
+﻿# Project NGA (RTX 5060 Custom Scarlett D3D12.X Runtime)
+
+> **Engineering Roadmap:** See [BLUEPRINT.md](BLUEPRINT.md) for the full introduction, target hardware goals, measured profiling telemetry, and 5-phase optimization plan.  
+> **Toolchain Setup:** Run [setup-toolchain.ps1](setup-toolchain.ps1) to install MSVC C++ Build Tools + Windows SDK before running `cargo build --release -p victory`.
+
+---
+
+## Upstream Layer Notes
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -48,8 +55,7 @@
 
 **The easy way: one file, nothing to build**
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
+> **Quick Build:** Run `cargo xtask policy` and `cargo build --release -p victory` from the workspace root.
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
