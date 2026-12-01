@@ -1,152 +1,159 @@
-# Project NGA — Engineering Blueprint & Optimization Roadmap (Rev 2)
+# Project NGA — Consolidated Engineering Plan (Rev 3)
 
-> **Document Purpose:** Measurement-driven engineering specification for building, profiling, and optimizing a custom Win64 build of the Scarlett D3D12.X / RDNA2 compatibility runtime, designed to be portable across **8 GB VRAM laptops/GPUs** while tuned on our **NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM, Blackwell, PCIe Gen5 x8, 24 GB DDR5 RAM, Windows 11)**.  
-> **Repository Policy:** Zero proprietary assets, executables, title-derived caches (`known-pipelines.bin`), or third-party title references belong in this repository. Per-title profiles/hashes live strictly in local runtime configuration outside version control.
+> **Strategy:** Cheapest and most informative work first. Config-only experiments come before instrumentation, measurement before optimization, and every optimization is guarded by correctness verification. Frame Generation comes last because it multiplies whatever base frame rate and input latency sit beneath it.  
+> **Hardware Target:** Portable across 8 GB VRAM laptops/GPUs, benchmarked on **NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM, Blackwell, PCIe Gen5 x8, 24 GB DDR5 RAM, Windows 11)**.  
+> **Repo Hygiene Policy:** No proprietary files, executables, title-derived shader hashes, cache filenames, or log filenames belong in this repository. External per-title profiles and raw captures live strictly outside version control under local app data.
 
 ---
 
-## 1. Introduction
+## 1. Introduction & Workspace Architecture
 
-**Project NGA** is an optimization-focused fork of the Rust Scarlett D3D12.X compatibility runtime (`apps/victory` + `crates/victory-*`). General-purpose defaults either assume high-VRAM/high-RAM desktops (`16–32 GB VRAM`, `32–64 GB RAM`) or rely on blunt static switches that hurt visual fidelity across mixed indoor/outdoor scenes.
-
-Rather than maintaining an isolated fork with brittle per-machine constants, NGA is structured as a **clean patch series over upstream** gated behind **runtime hardware/budget detection** (DXGI VRAM budget class + host commit headroom) and **per-phase rollback switches**, making every improvement testable, bisect-friendly, and upstreamable.
-
-### Workspace Architecture
+**Project NGA** is an optimization-focused patch series over the Rust Scarlett D3D12.X compatibility runtime (`apps/victory` + `crates/victory-*`). All changes are gated behind runtime hardware/budget detection and per-feature rollback switches (`NGA_GOVERNOR=0`, `NGA_REFRESH_ELIDE=0`, etc.) so improvements remain clean, bisect-friendly, and upstreamable.
 
 | Crate / Binary | Role in Runtime Pipeline |
 | :--- | :--- |
-| `apps/victory` | CLI entry point, launch orchestration (`src/play.rs`), offline warm-up (`src/warm.rs`), shader translation CLI, and output scaling (`src/native_1440p.rs`). |
-| `crates/victory-core` | Runtime configuration (`config.rs`), gamepad normalization (`pad.rs`), tracing logs (`logging.rs`), and asset policy checks (`policy.rs`). |
-| `crates/victory-pe` / `victory-loader` | Console PE mapping, static TLS redirection, delay-loaded host calls, and frame-rate pacing (`frame_rate.rs`). |
-| `crates/victory-hle` | Console OS HLE: DirectStorage (`dstorage.rs`), GameInput + native MnK (`gameinput.rs`, `mnk.rs`, `mousehook.rs`), lifecycle/haptics, audio (`xaudio2.rs`), and saves (`xgamesave.rs`). |
-| `crates/victory-gpu` | Core D3D12.X -> PC D3D12 layer: command recording (`list.rs`), host submission/sync (`host.rs`), memory residency (`residency.rs`), host buffer mirrors (`shadow.rs`), texture pools (`pool.rs`, `texture.rs`), descriptor heaps (`descriptor/`), indirect batches (`indirect/`), Streamline DLSS/Reflex/FG (`streamline.rs`), card profiling (`cardmeter.rs`), memory guards (`memguard.rs`), and F1/F3 UI (`host/menu.rs`, `host/panel.rs`). |
+| `apps/victory` | CLI entry point, launch orchestration (`src/play.rs`), offline pipeline warm-up (`src/warm.rs`), shader translation CLI, and output scaling (`src/native_1440p.rs`). |
+| `crates/victory-core` | Config (`config.rs`), gamepad state (`pad.rs`), tracing logs (`logging.rs`), and asset policy checks (`policy.rs`). |
+| `crates/victory-pe` / `victory-loader` | Console PE mapping, static TLS redirection, delay-loaded host calls, and frame pacing (`frame_rate.rs`). |
+| `crates/victory-hle` | Console OS HLE: DirectStorage (`dstorage.rs`), GameInput + MnK (`gameinput.rs`, `mnk.rs`, `mousehook.rs`), lifecycle/haptics, audio (`xaudio2.rs`), and saves (`xgamesave.rs`). |
+| `crates/victory-gpu` | D3D12.X -> PC D3D12 layer: command recording (`list.rs`), host submit/sync (`host.rs`), memory residency (`residency.rs`), host buffer mirrors (`shadow.rs`), texture pools (`pool.rs`, `texture.rs`), descriptor heaps (`descriptor/`), indirect batches (`indirect/`), Streamline DLSS/Reflex/FG (`streamline.rs`), card profiling (`cardmeter.rs`), memory guards (`memguard.rs`), and F1/F3 UI (`host/menu.rs`, `host/panel.rs`). |
 | `crates/victory-shader` | RDNA2/GFX10 -> DXIL translator (`emit/`), Wave64 -> Wave32 lowering for 32-lane warps, LDS optimization (`lds.rs`), and ray-query / BVH handling. |
-| `crates/victory-formats` | Texture detiling (`texture.rs`), BCPack decompression (`bcpack.rs`), and XMA audio decoding (`xma.rs`). |
+| `crates/victory-formats` | Texture detiling (`texture.rs`), BCPack decompression (`bcpack.rs`), and XMA decoding (`xma.rs`). |
 | `crates/victory-pipeline` / `victory-game` | Persistent PSO library cache (`cache.rs`) and host prompt/UI font scaling (`prompts/`). |
 
 ---
 
-## 2. Aim
+## 2. Aim & Realistic Targets
 
-Deliver a **verified, glitch-free, console-grade PC runtime experience** within an **8 GB VRAM / 24 GB RAM** laptop thermal and memory envelope:
+Deliver a stable, visually accurate runtime experience within an **8 GB VRAM / 24 GB RAM** laptop envelope:
+1. **Zero Visual Regressions:** Root-cause shader fixes for character shading/faces (replacing hardcoded shader bypasses), zero neon surface corruption, full foliage/LOD stability, and balanced interior bounce lighting.
+2. **Responsive Native Controls:** Borderless fullscreen, crisp UI scaling, low-latency 1:1 mouse camera & driving (`mousehook.rs` / `mnk.rs`), clean prompt isolation, and controller haptics.
+3. **Framerate & Latency Goals:** Break both the **CPU submit wall (`~119 ms` measured in an early indoor session; outdoor scenes observed even lower before Stage 1 baseline)** and the **GPU execution wall (`57–81 ms` -> `12.3–17.6 FPS` theoretical ceiling)**, pairing a healthy base rate with **DLSS Frame Generation** only when base frame times keep input latency responsive.
 
-1. **Zero Visual Regressions (Verified by Golden-Frame Regression Checks):**
-   - Properly translated character skin, eyes, lighting, and facial relocation (fixing the root shader translation bug rather than relying solely on bypass lists), zero neon/rainbow surface corruption, and zero cone-stretched geometry.
-   - Full foliage, prop, wildlife, and world LOD stability without unintended low-LOD culling or 1-frame texture blinking.
-   - Balanced interior bounce estimation without over-exposing daylight scenes.
-2. **Authentic Native Controls & Output:**
-   - Borderless fullscreen output, properly scaled UI/prompts, responsive 1:1 native mouse camera & driving (`mousehook.rs` / `mnk.rs`), clean input-device prompt isolation, and working controller haptics.
-3. **Framerate, Latency & Memory Stability:**
-   - Eliminate `0x8007000E` (`E_OUTOFMEMORY`) failures and host/VRAM swap thrashing.
-   - Drop both **CPU submit prep time (`119.4 ms`)** and **GPU execution time (`56.9–81.1 ms`)** so raw rendered framerate moves reliably into **`16–22+ FPS` outdoors** (breaking the `56.9 ms = 17.6 FPS` GPU ceiling via VRAM spill elimination, pass profiling, and optimal internal DLSS scaling).
-   - Layer **DLSS 4 Frame Generation (`2x`–`3x`, Reflex-decoupled)** on top of a healthy base rate—with FG's own VRAM and GPU time explicitly reserved in the budget—to sustain a **steady `30 FPS` cinematic lock (`45–60 FPS` stretch goal)**.
+| Tier | Outdoor Base FPS | Output FPS | Condition |
+| :--- | :---: | :---: | :--- |
+| **Floor** | `10–12 FPS` | `20–24 FPS` | Stage 2 complete, zero `E_OUTOFMEMORY` crashes |
+| **Target** | `16–18 FPS` | `30 FPS` | Stages 2–4 complete |
+| **Stretch** | `20+ FPS` | `45–60 FPS` | GPU frame time `< 50 ms` or lower internal render resolution accepted |
 
----
-
-## 3. Current Situation
-
-### A. Verified Toolchain & Hardware Envelope
-- **Build Pipeline (Phase 0 Complete):** Visual Studio 2022 Build Tools (`MSVC 14.44.35207` `link.exe`, `delayimp.lib`) + Windows SDK `10.0.26100.0` installed. Both `cargo xtask policy` (`454 files ok`) and `cargo check -p victory` pass natively under `1.98.1-x86_64-pc-windows-msvc`.
-- **Target GPU (`nvidia-smi`):** NVIDIA GeForce RTX 5060 Laptop GPU, Driver `596.36`, `8,151 MiB` total VRAM, `3,090 MHz` max boost clock, **`PCIe Gen 5 x8`** bus width (`x8` lanes increase sensitivity to PCIe VRAM spillover).
-- **Host Memory & Pagefile (`Win32_PageFileUsage`):** `24 GB` DDR5 RAM + `C:\pagefile.sys` at `6,950 MB` allocated (`6,589 MB` peak usage observed — **95% pagefile saturation**).
-- **Private Repo:** `JithuMon10/NGA` is live, policy-compliant, and sanitized.
-
-### B. Pre-Baseline Diagnostic Findings (`victory-nvidia-play-20261130-051415-580.log`)
-*(Note: Visual observations from earlier ad-hoc tests—roughly `10–13 FPS` indoors / `2.5–3.6 FPS` outdoors—are treated strictly as pre-baseline indicators. A formal 3-run fixed-route baseline with `p50`/`p95`/`p99` is Step 1 below.)*
-
-Telemetry from our Nov 30 Series S + DLSS Quality session exposed four distinct bottlenecks:
-
-| Bottleneck | Measured Evidence | Key Causal Insights & Open Hypotheses |
-| :--- | :--- | :--- |
-| **1. Host Commit & Mirror Bloat (`0x8007000E`)** | Process hit **`16,190 MB` private / `29,012 MB` committed** (`2,087 MB` free on system; `C:\pagefile.sys` peaked at `6,589 / 6,950 MB`). `host copies of title memory = 4,657 MB` (`4,253` mirrors). **`160` host mesh PSOs failed with `0x8007000E`**. | `0x8007000E` (`E_OUTOFMEMORY`) during PSO creation is very likely **host commit / driver-memory exhaustion** rather than VRAM alone. Why does a ~10 GB Series S guest profile hold 16 GB private + 4.65 GB host mirrors? We must isolate PSO concurrency (`VICTORY_PIPELINE_WORKERS`), `memguard` commit floor (`VICTORY_COMMIT_FLOOR_MB`), and mirror duplication separately from VRAM. |
-| **2. 8 GB VRAM Spill & Static Knobs** | **`9,374 MB` in use vs `7,131 MB` DXGI budget** (`+2.24 GB` over budget); `1,184` buffers turned down (`104 MB`). | `pool.rs` keeps up to `SPARE_KEPT = 64` blocks (`4 GiB`) unless `VICTORY_SPARE_SCALE=1`; `play.rs` forces `VICTORY_CARD_ALL=1`, `VICTORY_TEXTURE_SOFT_MB=3000`, `VICTORY_SAMPLED_EVICT=0`; `shadow.rs` allows card copies up to `80–97%` of budget. Static constants break across scene transitions; needs a dynamic governor. |
-| **3. CPU Submit Bottleneck (`119.4 ms`)** | Submitting thread takes **`119.4 ms/frame`** while GPU sits **idle `69.8–79.4 ms/frame`**. **`60.9 ms`** in list steps (`5,308 / 6,420` refreshes copied **0 bytes**, costing `36.0 ms`); **`28.5 ms`** syncing descriptor heaps; **`14.2 ms`** hashing/comparing card copies; **`48.1 ms`** relay (`43.34 ms` Win32 write-watch guards). | Skipping redundant zero-byte refreshes (`36.0 ms`) is the largest single CPU lever, but **must** ship with a debug hash-verification mode so silent staleness cannot sneak in. |
-| **4. GPU Execution Wall (`56.9–81.1 ms`)** | `cardmeter` recorded **`56.9–81.1 ms` GPU time** (`81.1 ms` in 246 title lists + 4.3 ms copy updates). | **Arithmetic Reality Check:** Even if CPU prep dropped to `0 ms`, `56.9–81.1 ms` GPU time caps rendering at **`12.3–17.6 FPS`**. Reclaiming PCIe paging from the 2.2 GB VRAM spill may cut part of this, **but Phase 2 alone cannot reach `16–22+ FPS` without explicit GPU profiling & GPU cost cuts**. |
-| **5. Visuals, Hashes & FG Pacing** | `play.rs:124` hardcodes `VICTORY_LEAVE_OUT` with `02384a60fda6f2d0,731a39171b568298`; `streamline.rs:2734` forces `set_reflex(true)` whenever Frame Gen is requested. | Bypassing facial relocation (`02384a60fda6f2d0`) is a workaround for an underlying shader translation fault (Wave64->Wave32 / swizzle / ray-query). DLSS Quality at 1440p + FG 3x/4x also consumes scarce 8 GB VRAM that must be explicitly budgeted. |
+*(Realistic assessment: `30 FPS` smooth output is plausible on an 8 GB RTX 5060 Laptop; `60 FPS` is a stretch depending on Stage 0 GPU scaling results.)*
 
 ---
 
-## 4. Revised Priority Order & Engineering Plan
+## 3. Current Situation (Pre-Baseline Diagnostics)
 
-Every phase below ships behind **runtime detection** (DXGI budget / commit class, not GPU model name) + **per-phase rollback env switches** so regressions can be isolated immediately.
-
----
-
-### Phase 0B — Clean Baseline, Environmental Audit & GPU Timeline Setup *(Do First)*
-**Goal:** Establish a single trustworthy benchmark baseline and full CPU + GPU visibility before editing runtime code.
-
-1. **Laptop Environment & Thermal Baseline (`nvidia-smi` + power checks):**
-   - Verify AC power plan, dGPU/MUX mode (no iGPU copy path overhead), `PCIe Gen5 x8` under load, and log GPU clock + temperature/power alongside frame times so 60-second thermal throttling never masquerades as a code regression.
-2. **3-Run Fixed-Route Harness (`VICTORY_BENCH_CSV`, `host/frame_log.rs`):**
-   - Pick two deterministic 60-second routes using `VICTORY_INPUT_REPLAY` (Scene A: Indoor Dialogue; Scene B: Outdoor Rooftop / Driving).
-   - Capture 3 runs per configuration (warmed cache, zero shader compilation), reporting **`p50` / `p95` / `p99` frame times**, DXGI local VRAM peak, committed RAM peak, and `0x8007000E` count.
-3. **GPU Timeline Profiling Track:**
-   - Capture runs with `VICTORY_CARD_METER_PIPELINES=1` (`cardmeter.rs:234`) plus an **NVIDIA Nsight Graphics / PIX** capture to break down the **`56.9–81.1 ms`** GPU budget by pass, separating true shader/fillrate cost from PCIe VRAM-spill stalls.
-4. **Baseline Binary Build & Policy Check:**
-   - Run `cargo build --release -p victory` and verify `upscaler-check`.
+- **Build System Verified:** Visual Studio 2022 Build Tools (`MSVC 14.44.35207` `link.exe`, `delayimp.lib`), Windows SDK `10.0.26100.0`, `cargo xtask policy` (`454 files ok`), and `cargo check -p victory` all pass cleanly.
+- **Hardware Telemetry (`nvidia-smi` + Windows):** RTX 5060 Laptop (`8,151 MiB` VRAM, `3,090 MHz` max boost, `PCIe Gen5 x8`), `24 GB` RAM + `C:\pagefile.sys` at `6,950 MB` (`6,589 MB` peak — **95% saturated**).
+- **Early Session Log Signals:**
+  - `29,012 MB` committed vs `~31 GB` commit limit (`2,087 MB` free) alongside `16,190 MB` private bytes and `4,657 MB` in host title mirrors, coinciding with **`160` mesh PSO `0x8007000E` (`E_OUTOFMEMORY`) failures**.
+  - DXGI local memory reached **`9,374 MB` vs `7,131 MB` budget** (`+2.24 GB` spill over PCIe x8), turning down `1,184` card copies (`pool.rs`, `shadow.rs`, `residency.rs`).
+  - Submitting thread spent **`119.4 ms/frame`** (`60.9 ms` in list steps across `47` refresh flushes / `6,420` items where `5,308` copied `0` bytes; `28.5 ms` descriptor sync; `43.3 ms` relay write-watch guards) while GPU spent **`56.9–81.1 ms/frame`** (sitting idle `~70–79 ms` waiting on CPU).
+  - Pre-baseline visual notes (`~10–13 FPS` indoors, `~2.5–3.6 FPS` outdoors) come from separate ad-hoc sessions and have not yet been locked to a fixed replay route.
 
 ---
 
-### Phase 1 — Host Commit Isolation & Dynamic 8 GB Residency Governor
-**Target files:** `crates/victory-gpu/src/residency.rs`, `pool.rs`, `shadow.rs`, `memguard.rs`, `sampled.rs`, `crates/victory-gpu/src/pipeline/make.rs`
+## 4. Six-Stage Execution Plan
 
-1. **Test Host-Commit `0x8007000E` Hypothesis Independently:**
-   - **Test 1A (PSO Concurrency):** Sweep `VICTORY_PIPELINE_WORKERS` (`make.rs:1671`, e.g., `1`, `2`, `4`) and `VICTORY_COMMIT_FLOOR_MB` (`memguard.rs:17`) on the fixed route and inspect failure counts.
-   - **Test 1B (Pagefile Headroom):** Measure system-managed large pagefile vs current `6,950 MB` (`6,589 MB` peak) to confirm whether host commit limit triggers the `160` mesh PSO rejections.
-   - **Test 1C (Mirror & Private RAM Audit):** Instrument `shadow.rs` and `procmem` to determine why a Series S profile holds `16,190 MB` private + `4,657 MB` in host title mirrors (`shadow.rs`), fixing mirror duplication before tuning pool caps.
-2. **Dynamic DXGI + Commit Residency Governor (with Hysteresis):**
-   - Replace fragile static defaults (`VICTORY_CARD_WINDOWS_MB`, `VICTORY_TEXTURE_SOFT_MB`, `VICTORY_LEVELS_ON_DEMAND`) with a small per-second/per-frame **Residency Governor** driven by live DXGI local budget/usage + `residency::headroom()` and **an explicit Frame Gen reserve** (accounting for DLSS Super Resolution + FG swapchain/history buffer footprint upfront!).
-   - *Normal headroom (`< 78%` budget):* Keep full detail (`LEVELS_ON_DEMAND` off), generous texture retention, and optimal card windows.
-   - *Elevated pressure (`78–88%` budget, with hysteresis):* Scale `pool.rs` idle blocks (`spare_scale()` / smaller pool slabs), tighten `shadow::card_room_for()` threshold, and engage conservative `VICTORY_SAMPLED_EVICT` (safe multi-frame fence aging so trees never blink).
-   - *Critical pressure (`> 88%` budget or host commit low):* Gracefully step down speculative prefetch (`prefetch_limit`) and mipmap streaming bias before hitting `7,131 MB` spill or `0x8007000E`.
-   - Gate behind `NGA_GOVERNOR=0` rollback switch and budget-class detection (`budget < 9.5 GiB`).
+### Stage 0: Config-Only Experiments *(First — 1 to 2 Days, Zero Code Edits)*
+Run each variable **one at a time** against the same route before changing any Rust code:
 
----
+| Experiment | Question It Answers |
+| :--- | :--- |
+| **1. Large Pagefile (`32–48 GB` fixed or large system-managed)** | Do the `160` `0x8007000E` mesh PSO failures vanish when commit headroom stops saturating (`29 GB / 31 GB`)? |
+| **2. `VICTORY_PIPELINE_WORKERS` sweep (`1`, `2`, `4`)** | Does lowering PSO compile concurrency eliminate host-commit `0x8007000E` failures? |
+| **3. DLSS internal-res sweep (`quality`, `balanced`, `performance`, `1080to1440`)** | Is `16–22 FPS` raw GPU rate plausible given the `57–81 ms` GPU wall, and how much RT VRAM/GPU ms does lower render res save? |
+| **4. Platform & Spill Audit** | Check AC power, dGPU/MUX mode, Resizable BAR status, HAGS on/off, `PCIe Gen5 x8` active link speed under load, GPU clocks/temps/TGP, and Task Manager "Shared GPU Memory" usage. |
 
-### Phase 2 — CPU Submit Reduction (`119.4 ms` -> Target `< 45–55 ms`)
-**Target files:** `crates/victory-gpu/src/host.rs`, `shadow.rs`, `watch.rs`, `descriptor/host.rs`, `apps/victory/src/warm.rs`
-
-1. **Zero-Byte Refresh Elision + Mandatory Hash Verification Mode (`host.rs:14101`, `shadow.rs`):**
-   - Build **`NGA_VERIFY_ELIDED_REFRESH=1`** (debug verification mode) FIRST: whenever dirty tracking marks a queued refresh span (`5,308 / 6,420` per frame) as unchanged/elided, hash the skipped guest range against its shadow copy and panic/log on any mismatch.
-   - Once verified across Scene A + Scene B, enable fast-path dirty-epoch elision on `refresh_front_spans` (`NGA_REFRESH_ELIDE=0` rollback). Target: reclaim most of the **`36.0 ms/frame`** wasted in empty flushes.
-2. **Write-Watch Guard Reduction & GPU Dirty Detection (`watch.rs`, `memory.rs`):**
-   - Evaluate upstream GPU dirty-page tracking (`VICTORY_GPU_DIRTY`) and 64 KiB tile windows (`VICTORY_WINDOW_ARENA`) to cut the `43.34 ms` Win32 write-watch guard churn and `14.2 ms` compare passes, A/B-tested under the verification mode.
-3. **Descriptor Heap Sync Coalescing (`descriptor/host.rs`):**
-   - Cut `28.5 ms/frame` descriptor heap scan/sync stalls by batching contiguous dirty slots and deferring non-bound page guards.
-4. **Full Offline Pipeline Cache Integrity (`apps/victory/src/warm.rs`):**
-   - Ensure local pre-warming compiles all required pipelines without skipping to fallback live compiles.
+**Stage 0 Decision Gate:**
+- If pagefile expansion alone clears `0x8007000E`, Stage 2 simplifies to memory tuning rather than emergency OOM firefighting.
+- If lower internal DLSS resolution roughly halves GPU frame time, `30 FPS` target is confirmed realistic.
 
 ---
 
-### Phase 3 — GPU Frame-Time Optimization & Root-Cause Visual Fixes
-**Target files:** `crates/victory-shader/src/emit/`, `crates/victory-gpu/src/ambient.rs`, `compose.rs`, `apps/victory/src/play.rs`
+### Stage 1: Clean Baseline & Instrumentation *(2 to 3 Days)*
+1. **3-Run Fixed-Route Harness (`VICTORY_BENCH_CSV`, `VICTORY_INPUT_REPLAY`):**
+   - Record two deterministic 60-second routes (**Scene A:** Indoor dialogue/cutscene; **Scene B:** Outdoor traversal/heavy geometry) after full shader warm-up.
+   - Log `p50`/`p95`/`p99` frame times, DXGI local peak, shared-GPU-memory use, commit peak, `0x8007000E` count, GPU clocks/power/temp (rejecting thermally throttled runs), and label which scene each log matches (separately capturing the `~3 FPS` worst-case outdoor stretch).
+2. **GPU Timeline Profile:**
+   - Capture one **Nsight Graphics / PIX** trace + `VICTORY_CARD_METER_PIPELINES=1` split by pass, separating true shader/fillrate time from PCIe spill stalls.
+3. **CPU Flush vs. Item Profile:**
+   - Measure per-flush fixed overhead vs. per-item cost across the `47` refresh flushes (`~0.77 ms/flush`) and `6,420` items (`host.rs`) before designing elision.
+4. **Input Latency Tracking:**
+   - Log PCL / end-to-end frame latency alongside FPS and define a strict latency ceiling so mouse/driving responsiveness is never sacrificed for fake smoothness.
+5. **Local Golden Captures (Stored Outside Git):**
+   - Capture reference frames with **FG off** and fixed/no upscaler (ideally pre-upscale), plus a targeted near-black-pixel ratio check across character face regions.
 
-1. **Break the `56.9–81.1 ms` GPU Wall:**
-   - **Internal Resolution & Upscaler Sweet Spot (Test Early!):** Benchmark `--dlss balanced`, `--dlss performance`, and `1080to1440` alongside `--res 1440 --dlss quality` right after Phase 1. Dropping internal render targets shrinks both RT VRAM footprint and pixel-shader GPU ms immediately on 8 GB cards.
-   - **Per-Pass GPU Timeline Cuts:** Use Phase 0B Nsight/PIX + `VICTORY_CARD_METER_PIPELINES=1` data to identify top GPU-ms compute/mesh passes and port batched timestamp/pass wins (e.g., transparent reflection miss pass, wave-wide reflection exclusions).
-2. **Fix Facial Relocation Shader Instead of Bypassing (`02384a60fda6f2d0`):**
-   - Capture compute pipeline `02384a60fda6f2d0` and inspect its lowered Wave32 DXIL in `crates/victory-shader` (`emit/lower.rs`, Wave64->Wave32 lane provenance / swizzle / ray-query). Goal: fix the translator bug causing black silhouettes so it runs cleanly at low cost instead of relying on `VICTORY_LEAVE_OUT`.
-3. **Externalize Per-Title Profiles (`~/.local` / `%LOCALAPPDATA%\victory\profiles\`):**
-   - Move any title-specific shader hashes (`02384a60fda6f2d0`, `731a39171b568298`), fallback lighting curves (`AMBIENT`, `AMBIENT_AIR`, `PROBE_NEUTRAL`), and camera hook offsets cleanly into an **external profile TOML outside the repo**.
-4. **Golden-Frame Visual Regression Suite (Local Captures Only):**
-   - Save baseline reference frames locally (outside git) for Scene A & Scene B and run automated SSIM / perceptual diff checks after any shader, residency, or eviction change to guarantee no silent return of dark faces, cone hair, or blinking foliage.
-
----
-
-### Phase 4 — DLSS 4 Multi-Frame Generation & Presets (Run Last After Base FPS Stabilizes)
-**Target files:** `crates/victory-gpu/src/streamline.rs`, `crates/victory-gpu/src/host.rs`
-
-1. **Reflex Decoupling Toggle (`streamline.rs:1270, 2732–2736`):**
-   - Add `VICTORY_FG_REFLEX_OFF` (rollback-capable) so DLSS Frame Generation can run without forcing `set_reflex(true)`, reclaiming any Streamline present sleep stall once base CPU/GPU time is low.
-2. **Overlay Exclusion & Final RTX 5060 Profiles:**
-   - Keep F1/F3 UI overlays excluded from FG buffers (`fg_rect.rs`).
-   - Calibrate final launch presets (**30 FPS Cinematic** with 2x FG + **45–60 FPS High-Fluidity** with 3x FG + DLSS Balanced/1080p) only after base frame times and 8 GB FG VRAM budgets are proven stable across 3-run benchmarks.
+**Stage 1 Exit Gate:** Reproducible 3-run baseline table for Scene A & Scene B + pass-by-pass GPU breakdown + flush vs. item CPU split + latency baseline.
 
 ---
 
-## 5. Quality Gates & Patch Discipline
-- **Upstream-First Branches:** Organize every change cleanly into focused commits/topics (Residency Governor, Mirror Audit, Refresh Elision + Verifier, Shader Fix, Reflex Toggle) so general 8 GB / CPU fixes can stay clean and upstreamable.
-- **Zero Regression Checks per Milestone:**
-  1. `cargo xtask policy` passes.
-  2. `cargo test --locked -p victory-gpu` passes (plus new unit tests for governor hysteresis and elided-refresh hash verification).
-  3. 3-run fixed-route benchmark (`p50`/`p95`/`p99`, VRAM peak, commit peak, thermal/clock log) + local golden-frame SSIM check pass without regression.
+### Stage 2: Memory Stability & Residency Governor *(1 to 2 Weeks)*
+1. **Host Mirror & Private RAM Audit (`shadow.rs`, `procmem`):**
+   - Identify why a `~10 GB` Series S guest footprint holds `~16 GB` private bytes and `~4.6 GB` of shadow mirrors (`4,253` objects). Eliminating redundant host copies reduces both commit limit pressure and VRAM-adjacent allocations.
+2. **Static 8 GB Preset (Learn Empirical Thresholds First):**
+   - Cap idle pool blocks (`pool.rs`), tighten `shadow.rs` card-window threshold, lower texture soft cap, and **empirically measure the DLSS + Frame Gen DXGI VRAM delta** when toggled rather than guessing reserve size.
+3. **Safe Sampled Eviction (`sampled.rs`, `descriptor/host.rs`):**
+   - Multi-frame fence aging + telemetry counter logging any evict-then-reuse thrash within `N` frames.
+4. **Dynamic Residency Governor (Built Only After Presets Measure Real Working Sets):**
+   - Subscribe to **DXGI budget-change notifications**, scale retention/streaming tiers using **measured working-set thresholds** (not unverified `78%/88%` guesses), and enforce **time-based minimum dwell + threshold hysteresis** to prevent LOD/texture flapping. Guard with `NGA_GOVERNOR=0` rollback.
+
+**Stage 2 Exit Gate (3/3 Runs):** `0` `0x8007000E` failures; DXGI local VRAM peak `<= 6,800 MB`; commit peak at least `2 GB` below system commit limit; `p95` frame time no worse than Stage 1 baseline.
+
+---
+
+### Stage 3: CPU Submit Reduction *(2 to 3 Weeks)*
+**Target:** `host.rs`, `shadow.rs`, `watch.rs`, `descriptor/host.rs`, `apps/victory/src/warm.rs`
+
+1. **Verification Mode First (`NGA_VERIFY_ELIDED_REFRESH`):**
+   - Hash skipped spans against shadow copies; **log and re-check on mismatch** (never panic on transient guest-write races) and support `1-in-N` sampling for soak tests. **Never include verifier overhead in FPS benchmarks.**
+2. **Elision & Flush Coalescing:**
+   - Implement per-item zero-byte elision and/or flush coalescing guided by Stage 1's per-flush vs. per-item measurement (rollback: `NGA_REFRESH_ELIDE=0`).
+3. **Write-Watch & Dirty Tracking (`watch.rs`, `memory.rs`):**
+   - Trial `VICTORY_GPU_DIRTY` and `VICTORY_WINDOW_ARENA` behind the verifier to cut the `43.3 ms` Win32 write-watch guard churn.
+4. **Descriptor Heap Batching (`descriptor/host.rs`) & Pre-Warm Integrity (`warm.rs`):**
+   - Coalesce dirty descriptor slots, defer non-bound page guards, and guarantee zero fallback live PSO compiles during benchmark routes.
+
+**Stage 3 Exit Gate:** CPU submit prep `< 55 ms` (stretch `< 45 ms`), `0` verified elision mismatches over Scene A + Scene B (sampled soak), and golden visual checks unchanged.
+
+---
+
+### Stage 4: GPU Frame Time *(Parallel With Stage 3 — 2 to 3 Weeks)*
+Once CPU submit drops below GPU time, GPU execution (`57–81 ms`) becomes the critical path:
+1. Re-measure how much of the `57–81 ms` GPU cost disappeared automatically once Stage 2 stopped the `+2.24 GB` PCIe VRAM spill.
+2. Cut or optimize top GPU-ms compute/mesh passes identified in Stage 1 Nsight/PIX captures, gating heavy reflection or ray-query passes behind profile options.
+3. Pair with optimal DLSS internal render resolution found in Stage 0.
+
+**Stage 4 Exit Gate:** GPU frame time `< 50 ms` on Scene B, sustaining **`16–22+ FPS` raw rendered base rate**.
+
+---
+
+### Stage 5: Visual Correctness & External Profiles *(2 Weeks, Overlapping)*
+1. **Fix Facial-Relocation Shader Root Cause (`crates/victory-shader`):**
+   - Capture the broken compute shader pass, inspect lowered Wave32 DXIL (`emit/lower.rs` — Wave64-to-Wave32 lane provenance, swizzle, ray-query paths), fix the translation bug, and add a shader unit regression test instead of skipping the pass.
+2. **External Runtime Profile (`%LOCALAPPDATA%`):**
+   - Keep all title-specific shader hashes, ambient curves, and camera hook tables in an external user profile outside git.
+3. **Lighting & Full-Detail LOD (`ambient.rs`, `play.rs`):**
+   - Tune interior bounce parameters against Stage 1 golden frames (checking both dark interiors and sunlit exteriors) and re-enable full-detail LOD only once Stage 2 VRAM gates pass safely.
+
+---
+
+### Stage 6: Frame Generation & Launch Presets *(1 Week — Final Stage)*
+1. **Decouple Reflex Sleep From PCL Markers (`streamline.rs`):**
+   - Separate **"disable Reflex low-latency sleep mode"** from **"keep sending PCL pacing markers"** (rollback switch, off by default until proven safe). Verify per-frame DLSS FG status (`slDLSSGGetState`) and measure both FPS and end-to-end input latency on the RTX 5060.
+2. **Exclude UI Overlays (`fg_rect.rs`):** Keep F1/F3 and HUD elements clean during FG.
+3. **Final Empirically Calibrated Presets (Respecting Latency Ceiling):**
+
+| Profile | Target Base FPS | Target Output FPS | Best Use Case |
+| :--- | :---: | :---: | :--- |
+| **Cinematic** | `~15–20 FPS` | `30 FPS` (`2x FG`) | Smooth cutscenes, walking, exploration (higher input latency) |
+| **High-Fluidity** | `20+ FPS` | `45–60 FPS` (`2x–3x FG`) | Only if Stage 4 achieves `20+` base FPS cleanly |
+| **Low-Latency** | `30 FPS` native | `30 FPS` | Preferred for fast driving & 1:1 mouse aiming if native `30` is reached |
+
+---
+
+## 5. Process & Verification Rules
+- **Branching & Rollbacks:** One isolated topic per branch, upstream-compatible commits, and an explicit env-var rollback switch per optimization.
+- **Per-Milestone CI Gate:**
+  1. `cargo xtask policy` passes (zero unapproved binaries/assets).
+  2. `cargo test --locked -p victory-gpu` (plus shader/governor/verifier tests) passes.
+  3. 3-run fixed-route benchmark (`p50`/`p95`/`p99`, VRAM/commit peaks, clock/thermal sanity) + local golden-frame checks pass with zero regression.
