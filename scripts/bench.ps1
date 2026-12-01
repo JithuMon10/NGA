@@ -87,6 +87,10 @@ param(
     # The title's own ray tracing (VICTORY_BVH_BUILDER=1/0); default: as
     # `play` has it (on).
     [ValidateSet('default', 'on', 'off')][string]$RayTracing = 'default',
+    # Output/scene resolution (`play --res`): 1440, 1080to1440, 4k.
+    [ValidateSet('1440', '1080to1440', '4k')][string]$Res = '1440',
+    # Series S console profile (`play --series-s`).
+    [switch]$SeriesS,
     # DLSS in place of the title's upscaling (`play --dlss`); off or quality
     # for the baseline. Needs NVIDIA's files (`victory get-dlss`) unless off.
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'quality',
@@ -186,7 +190,7 @@ $fgRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::streamline: DLSS Frame Generat
 # than switches do, so runs are compared band by band.
 $bands = @(@(500, 2000), @(2000, 3000), @(3000, 4500), @(4500, 7000), @(7000, [int]::MaxValue))
 # The load sampled while the title runs (samples.csv, every -SampleEvery s).
-$sampleHead = 'at,cpu_pct,private_gb,commit_gb,gpu_pct,vram_mb,power_w'
+$sampleHead = 'at,cpu_pct,private_gb,commit_gb,gpu_pct,vram_mb,power_w,gpu_clk_mhz,gpu_temp_c,pcie_gen'
 
 function Format-Number($value) {
     if ($null -eq $value) { return '-' }
@@ -200,14 +204,16 @@ function Show-Compare([string[]]$dirs) {
         Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
     }
     $heads = ($metrics | ForEach-Object { $_.head }) -join ' | '
-    ('| run | setup | frame lines | ' + $heads + ' | p99 frame time ms | 1 % low fps | 0.1 % low fps | GPU busy % | VRAM MB (peak) | not translated | refused | crashes |')
-    ('|' + ('---|' * ($metrics.Count + 11)))
+    ('| run | setup | frame lines | ' + $heads + ' | p50 / p95 / p99 ms | 1 % low fps | 0.1 % low fps | GPU busy % | VRAM MB (peak) | commit peak GB | 0x8007000E | not translated | refused | crashes |')
+    ('|' + ('---|' * ($metrics.Count + 13)))
     foreach ($r in $runs) {
         $cells = ($metrics | ForEach-Object { Format-Number $r.median.($_.key) }) -join ' | '
-        $setup = if ($r.config) { 'RT ' + $r.config.ray_tracing + ', DLSS ' + $r.config.dlss + ', FG ' + $r.config.frame_generation } else { '-' }
-        ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + (Format-Number $r.p99_ms) + ' | ' +
+        $setup = if ($r.config) { "$($r.config.console) $($r.config.res), RT $($r.config.ray_tracing), DLSS $($r.config.dlss), FG $($r.config.frame_generation)" } else { '-' }
+        $pcts = "$(Format-Number $r.p50_ms) / $(Format-Number $r.p95_ms) / $(Format-Number $r.p99_ms)"
+        ('| ' + $r.label + ' | ' + $setup + ' | ' + $r.lines + ' | ' + $cells + ' | ' + $pcts + ' | ' +
             (Format-Number $r.low1_fps) + ' | ' + (Format-Number $r.low01_fps) + ' | ' + (Format-Number $r.load.gpu_pct) + ' | ' +
             (Format-Number $r.load.vram_mb) + ' (' + (Format-Number $r.load.vram_peak_mb) + ') | ' +
+            (Format-Number $r.load.commit_peak_gb) + ' | ' + $r.oom_0x8007000e + ' | ' +
             $r.untranslated + ' | ' + $r.refused + ' | ' + $r.crashes + ' |')
     }
     ''
@@ -264,6 +270,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $rows = New-Object System.Collections.Generic.List[object]
     $untranslated = @{}
     $refused = @{}
+    $oomCount = 0
     $notes = New-Object System.Collections.Generic.List[string]
     $times = New-Object System.Collections.Generic.List[object]
     $dlssLines = New-Object System.Collections.Generic.List[object]
@@ -305,6 +312,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
             $row = [ordered]@{ at = [datetime]::Parse($m.Groups['ts'].Value, $invariant).ToUniversalTime() }
             foreach ($k in $fields) { $row[$k] = [double]::Parse($m.Groups[$k].Value, $invariant) }
             $rows.Add([pscustomobject]$row)
+        } elseif ($line -match '0x8007000[eE]') {
+            $oomCount++
         } elseif ($line -match 'shader does not translate.*?([0-9a-f]{16})') {
             $untranslated[$Matches[1]] = 1
         } elseif ($line -match 'host (mesh )?pipeline refused.*shaders=(\[.*?\])') {
@@ -353,6 +362,12 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 $load[$k] = if ($values.Count) { [math]::Round(($values | Measure-Object -Average).Average, 1) } else { $null }
                 if ($k -eq 'vram_mb') {
                     $load['vram_peak_mb'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Maximum).Maximum, 0) } else { $null }
+                } elseif ($k -eq 'commit_gb') {
+                    $load['commit_peak_gb'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Maximum).Maximum, 2) } else { $null }
+                } elseif ($k -eq 'gpu_clk_mhz') {
+                    $load['gpu_clk_min_mhz'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Minimum).Minimum, 0) } else { $null }
+                } elseif ($k -eq 'gpu_temp_c') {
+                    $load['gpu_temp_max_c'] = if ($values.Count) { [math]::Round(($values | Measure-Object -Maximum).Maximum, 0) } else { $null }
                 }
             }
         }
@@ -379,6 +394,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         $median[$k] = Get-Median $values
         $mean[$k] = if ($values.Count) { ($values | Measure-Object -Average).Average } else { $null }
     }
+    $p50 = Get-Percentile $frameTimes 0.50
+    $p95 = Get-Percentile $frameTimes 0.95
     $p99 = Get-Percentile $frameTimes 0.99
     $p999 = Get-Percentile $frameTimes 0.999
     # What DLSS and frame generation did in the window: upscalings per frame (about 1 with DLSS on) and
@@ -420,6 +437,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         median          = $median
         mean            = $mean
         frames          = $frameTimes.Count
+        p50_ms          = $p50
+        p95_ms          = $p95
         p99_ms          = $p99
         low1_fps        = if ($p99) { [math]::Round(1000 / $p99, 1) } else { $null }
         p999_ms         = $p999
@@ -430,6 +449,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         load            = $load
         untranslated    = $untranslated.Count
         refused         = $refused.Count
+        oom_0x8007000e  = $oomCount
         crashes         = if (Test-Path -LiteralPath $crashes) { @(Get-Content -LiteralPath $crashes).Count } else { 0 }
         notes           = $notes
     }
@@ -451,7 +471,7 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     }
     $md.Add('- world after ' + $summary.world_after_s + ' s; window ' + $summary.window + ': ' + $window.Count + ' frame lines')
     $md.Add('- shaders not translated: ' + $untranslated.Count + '; host pipelines refused: ' + $refused.Count +
-        '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
+        '; 0x8007000E: ' + $oomCount + '; crashes.log lines: ' + $summary.crashes + '; exit: ' + $facts.exit + '; peak private memory: ' + $facts.peak_private_gb + ' GB')
     $md.Add('')
     $md.Add('| | ' + $heads + ' |')
     $md.Add('|---|' + ('---|' * $metrics.Count))
@@ -459,8 +479,8 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $md.Add('| mean | ' + (($metrics | ForEach-Object { Format-Number $mean[$_.key] }) -join ' | ') + ' |')
     $md.Add('')
     if ($frameTimes.Count) {
-        $md.Add('- p99 frame time: ' + (Format-Number $p99) + ' ms (1 % low ' + (Format-Number $summary.low1_fps) +
-            ' fps; 99th percentile of ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
+        $md.Add('- p50 / p95 / p99 frame time: ' + (Format-Number $p50) + ' / ' + (Format-Number $p95) + ' / ' + (Format-Number $p99) +
+            ' ms (1 % low ' + (Format-Number $summary.low1_fps) + ' fps over ' + $frameTimes.Count + ' frame times); p99.9 ' + (Format-Number $p999) +
             ' ms (0.1 % low ' + (Format-Number $summary.low01_fps) + ' fps)')
         if ($fgWin.Count) {
             $md.Add('- DLSS upscalings per frame (median) ' + (Format-Number $dlssUp) + '; frame generation: ' +
@@ -475,9 +495,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
                 ' ms, IQR ' + (Format-Number $_.ms_p25) + '-' + (Format-Number $_.ms_p75) + ' ms; ' + $_.lines + ')' }) -join ', '))
     if ($load.Count) {
         $md.Add('- load, window mean: processor ' + (Format-Number $load.cpu_pct) + ' % of all cores, private ' +
-            (Format-Number $load.private_gb) + ' GB, commit ' + (Format-Number $load.commit_gb) + ' GB, card ' +
-            (Format-Number $load.gpu_pct) + ' % (busy share, not proof of a GPU limit), video memory ' + (Format-Number $load.vram_mb) +
-            ' MB (peak ' + (Format-Number $load.vram_peak_mb) + '), ' + (Format-Number $load.power_w) + ' W')
+            (Format-Number $load.private_gb) + ' GB, commit ' + (Format-Number $load.commit_gb) + ' GB (peak ' + (Format-Number $load.commit_peak_gb) + '), card ' +
+            (Format-Number $load.gpu_pct) + ' %, video memory ' + (Format-Number $load.vram_mb) +
+            ' MB (peak ' + (Format-Number $load.vram_peak_mb) + '), ' + (Format-Number $load.power_w) + ' W, clock ' + (Format-Number $load.gpu_clk_mhz) +
+            ' MHz (min ' + (Format-Number $load.gpu_clk_min_mhz) + '), temp ' + (Format-Number $load.gpu_temp_c) + ' C (max ' + (Format-Number $load.gpu_temp_max_c) + '), PCIe Gen ' + (Format-Number $load.pcie_gen))
     }
     if ($notes.Count) {
         $md.Add('')
@@ -597,11 +618,14 @@ if ($Route) {
     $routeHash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($playSet['VICTORY_KEYS'])) | Select-Object -First 8 | ForEach-Object { $_.ToString('x2') })
 }
 foreach ($k in $Switches.Keys) { $playSet[$k] = [string]$Switches[$k] }
-$playArgs = @('play', "`"$Exe`"", '--dlss', $Dlss)
+$playArgs = @('play', "`"$Exe`"", '--res', $Res, '--dlss', $Dlss)
+if ($SeriesS) { $playArgs += '--series-s' }
 if ($FrameGen -eq 'off') { $playArgs += '--no-framegen-ready' }
 elseif ($FrameGen -ne 'ready') { $playArgs += @('--framegen', $FrameGen) }
 foreach ($k in $playSet.Keys) { $playArgs += @('--set', "`"$k=$($playSet[$k])`"") }
 $config = [ordered]@{
+    console          = $(if ($SeriesS) { 'series-s' } else { 'series-x' })
+    res              = $Res
     ray_tracing      = $(if ($RayTracing -eq 'default') { 'default (on)' } else { $RayTracing })
     dlss             = $Dlss
     frame_generation = $FrameGen
@@ -621,7 +645,7 @@ if (Test-Path -LiteralPath $menuFile) {
     $wantFg = if ($FrameGen -match '^[2-6]$') { $FrameGen } else { '0' }
     $clash = New-Object System.Collections.Generic.List[string]
     $expect = @{
-        VICTORY_MENU_CONSOLE = 'series-x'; VICTORY_MENU_RES = '1440'; VICTORY_MENU_DLSS = $Dlss; VICTORY_MENU_FPS = '1000'
+        VICTORY_MENU_CONSOLE = $(if ($SeriesS) { 'series-s' } else { 'series-x' }); VICTORY_MENU_RES = $Res; VICTORY_MENU_DLSS = $Dlss; VICTORY_MENU_FPS = '1000'
     }
     foreach ($k in $expect.Keys) {
         if ($saved.ContainsKey($k) -and $saved[$k] -ne $expect[$k]) { $clash.Add("$k=$($saved[$k]) (the run wants $($expect[$k]))") }
@@ -842,14 +866,14 @@ function Add-Sample($title) {
     $private = if ($title) { ($title.PrivateMemorySize64 / 1GB).ToString('0.00', $invariant) } else { '' }
     $os = Get-CimInstance Win32_OperatingSystem
     $commit = (($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB).ToString('0.00', $invariant)
-    $card = @('', '', '')
+    $card = @('', '', '', '', '', '')
     if ($smi) {
-        $answer = & $smi.Source --query-gpu=utilization.gpu,memory.used,power.draw --format=csv,noheader,nounits 2>$null |
+        $answer = & $smi.Source --query-gpu=utilization.gpu,memory.used,power.draw,clocks.current.graphics,temperature.gpu,pcie.link.gen.current --format=csv,noheader,nounits 2>$null |
             Select-Object -First 1
         if ($answer) {
             # Numbers only: a field the card does not report ([N/A], text) stays empty.
             $parts = @("$answer" -split ',')
-            $card = @(for ($i = 0; $i -lt 3; $i++) {
+            $card = @(for ($i = 0; $i -lt 6; $i++) {
                 $v = 0.0
                 if ($i -lt $parts.Count -and
                     [double]::TryParse($parts[$i].Trim(), [Globalization.NumberStyles]::Float, $invariant, [ref]$v)) {
