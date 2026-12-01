@@ -47,7 +47,7 @@ Deliver a **console-grade, glitch-free PC experience** on an RTX 5060 Laptop (8 
 ### A. Toolchain & Repo Readiness
 - **Private Repo:** `JithuMon10/NGA` is cleanly initialized with all binaries/assets excluded and sanitized against upstream title/publisher strings.
 - **Rust Toolchain:** `1.98.1-x86_64-pc-windows-msvc` (`rust-toolchain.toml`) is active.
-- **C++ Linker / SDK:** Visual Studio 2022 Build Tools (`link.exe`, `delayimp.lib`, Windows SDK `10.0.26100.0`) is finishing installation via [setup-toolchain.ps1](setup-toolchain.ps1). Native `cargo build --release -p victory` requires `link.exe` + `delayimp.lib` for `apps/victory/build.rs` (`/EXPORT:D3D12SDKVersion,DATA`, `/DELAYLOAD:d3d12.dll`).
+- **C++ Linker / SDK:** Visual Studio 2022 Build Tools (`MSVC 14.44.35207` `link.exe`, `delayimp.lib`, Windows SDK `10.0.26100.0`) installed cleanly. `cargo xtask policy` (454 files) and `cargo check -p victory` already **pass** natively (`apps/victory/build.rs` `/EXPORT:D3D12SDKVersion,DATA`, `/DELAYLOAD:d3d12.dll`).
 - **Local Caches Preserved:** `%LOCALAPPDATA%\victory\cache\pipelines\known-pipelines.bin` (**53.17 MB**) and NVIDIA Streamline SDK v2.14.16 (`sl.interposer.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`) are already cached locally.
 
 ### B. Measured Hardware Telemetry (`victory-nvidia-play-20261130-051415-580.log`)
@@ -155,6 +155,5 @@ Every commit modifying runtime behavior must pass:
 ---
 
 ## 5. Immediate Next Steps
-1. Finish Visual Studio 2022 Build Tools install (`link.exe` + Windows SDK).
-2. Run first native compile check (`cargo check --workspace` & `cargo build --release -p victory`).
-3. Start **Phase 1** implementation & commit each clean, tested improvement incrementally to `JithuMon10/NGA`.
+1. Build baseline release binary (`cargo build --release -p victory`) and verify `upscaler-check` + baseline route.
+2. Start **Phase 1** implementation (8 GB VRAM budget control & `0x8007000E` elimination) & commit each clean, tested improvement incrementally to `JithuMon10/NGA`.
