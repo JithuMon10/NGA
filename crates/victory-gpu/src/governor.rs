@@ -127,6 +127,7 @@ impl Default for State {
 }
 
 impl State {
+    #[cfg(test)]
     pub(crate) fn tier(self) -> Tier {
         self.tier
     }
