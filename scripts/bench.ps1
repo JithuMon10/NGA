@@ -276,7 +276,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
     $dlssLines = New-Object System.Collections.Generic.List[object]
     $fgLines = New-Object System.Collections.Generic.List[object]
     $first = $null
-    foreach ($raw in [System.IO.File]::ReadLines($log)) {
+    $logStream = [System.IO.File]::Open($log, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $logReader = New-Object System.IO.StreamReader($logStream)
+    try {
+      while ($null -ne ($raw = $logReader.ReadLine())) {
         # A log written with colours (no NO_COLOR) reads the same.
         $line = $raw -replace "$([char]27)\[[0-9;]*m", ''
         if (-not $first -and $line -match '^(\S+Z)\s') { $first = [datetime]::Parse($Matches[1], $invariant).ToUniversalTime() }
@@ -321,6 +324,10 @@ function Write-Summary([string]$dir, [hashtable]$facts) {
         } elseif ($line -match 'device removed|DEVICE_REMOVED|DEVICE_HUNG|unhandled exception|slow driver compile') {
             if ($notes.Count -lt 40) { $notes.Add((Hide-Paths ($line -replace '^\S+\s+', ''))) }
         }
+      }
+    } finally {
+      $logReader.Dispose()
+      $logStream.Dispose()
     }
     $world = $rows | Where-Object { $_.draws -ge $worldDraws } | Select-Object -First 1
     $window = @()
@@ -943,12 +950,14 @@ try {
 } finally {
     # Stopping the title must not keep the variables from being put back.
     try {
+        $exeStem = [IO.Path]::GetFileNameWithoutExtension($Exe)
+        Get-Process -Name victory, $exeStem -ErrorAction SilentlyContinue |
+            Where-Object { ($proc -and $_.Id -eq $proc.Id) -or $_.StartTime -ge $launched } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
         if ($proc -and -not $proc.HasExited) {
-            Get-Process -Name victory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Id -eq $proc.Id -or $_.StartTime -ge $launched } |
-                Stop-Process -Force -ErrorAction SilentlyContinue
             if (-not $proc.WaitForExit(30000)) { Write-Warning 'the title did not exit within 30 s of being stopped' }
         }
+        Start-Sleep -Milliseconds 300
     } catch {
         Write-Warning "stopping the title: $_"
     } finally {
