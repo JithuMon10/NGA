@@ -177,7 +177,7 @@ $fields = 'fps', 'ms', 'prep', 'copyms', 'texms', 'gpu', 'back', 'draws', 'dropp
 $lineRe = [regex]('^(?<ts>\S+Z)\s+INFO victory_gpu::host: (?<fps>[\d.]+) fps, (?<ms>[\d.]+) ms/frame ' +
     '\((?<prep>[\d.]+) preparing: copies (?<copyms>[\d.]+) ms [\d.]+ MB, textures (?<texms>[\d.]+) ms [\d.]+ MB; ' +
     '(?<gpu>[\d.]+) on the GPU; (?<back>[\d.]+) copying back [\d.]+ MB\), (?<draws>\d+) draws/frame, ' +
-    'dropped (?<dropped>\d+) without a host pipeline \((?<making>\d+) being made\)')
+    'dropped (?<dropped>\d+) (?:draws or dispatches|without a host pipeline) \((?<making>\d+) being made\)')
 $worldDraws = 500
 # The frame log's line of every frame's length (diagnostics builds).
 # (host.rs `FrameTimes::line`: every 5 s, lengths in tenths of a millisecond.)
@@ -524,12 +524,17 @@ if ($Compare) {
 }
 
 if ($From) {
-    $old = Get-Content -Raw -LiteralPath (Join-Path $From 'summary.json') | ConvertFrom-Json
-    $switchTable = @{}
-    if ($old.switches) { $old.switches.PSObject.Properties | ForEach-Object { $switchTable[$_.Name] = $_.Value } }
-    $facts = @{
-        label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
-        exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
+    $sumPath = Join-Path $From 'summary.json'
+    if (Test-Path -LiteralPath $sumPath) {
+        $old = Get-Content -Raw -LiteralPath $sumPath | ConvertFrom-Json
+        $switchTable = @{}
+        if ($old.switches) { $old.switches.PSObject.Properties | ForEach-Object { $switchTable[$_.Name] = $_.Value } }
+        $facts = @{
+            label = $old.label; switches = $switchTable; commit = $old.commit; gpu = $old.gpu; driver = $old.driver
+            exit = $old.exit; peak_private_gb = $old.peak_private_gb; config = $old.config; effective = $old.effective
+        }
+    } else {
+        $facts = @{ label = (Split-Path -Leaf $From); switches = @{} }
     }
     if (-not (Write-Summary $From $facts)) { exit 1 }
     return
