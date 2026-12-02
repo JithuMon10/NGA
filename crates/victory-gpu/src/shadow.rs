@@ -7326,14 +7326,83 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             say_not_watched(from, to);
         }
+        return self.update_unwatched(from, to, crate::host::refresh_elision_enabled());
+    }
+
+    fn update_unwatched(&self, from: usize, to: usize, elide: bool) -> usize {
+        if !elide {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let copied = self.copy(from, to);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::whole(from, copied, started.elapsed().as_micros() as u64);
+            return copied;
+        }
+
+        const PAGE_SIZE: usize = 4096;
+        let start = self.start as usize;
+        let mut scratch = [0u8; PAGE_SIZE];
+        let mut dirty = Vec::new();
         #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        let mut unchanged = 0usize;
+        #[cfg(feature = "diagnostics")]
+        let mut unmapped = 0usize;
+        let mut page = from / PAGE_SIZE * PAGE_SIZE;
+        while page < to {
+            let (at, end) = (page.max(from), page.saturating_add(PAGE_SIZE).min(to));
+            let bytes = end - at;
+            let got = crate::host::read_there(at as *const u8, &mut scratch[..bytes]);
+            #[cfg(feature = "diagnostics")]
+            {
+                unmapped += bytes.saturating_sub(got);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = got;
+            // SAFETY: this chunk lies inside the live host mirror allocation.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start), bytes) };
+            if held == &scratch[..bytes]
+                && (!crate::host::verify_elided_refresh() || crate::host::verify_clean_refresh(self, at, end))
+            {
+                #[cfg(feature = "diagnostics")]
+                {
+                    unchanged += bytes;
+                }
+            } else {
+                match dirty.last_mut() {
+                    Some((_, last_end)) if *last_end == at => *last_end = end,
+                    _ => dirty.push((at, end)),
+                }
+            }
+            page = page.saturating_add(PAGE_SIZE);
+        }
+
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, unchanged as u64);
+            add(C::Unmapped, unmapped as u64);
+            add(C::SkippedBytes, unchanged as u64);
+        }
+        if dirty.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Skipped, 1);
+            }
+            return 0;
+        }
+
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        let copied = dirty.into_iter().map(|(a, b)| self.copy(a, b)).sum::<usize>();
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        crate::copystat::add(crate::copystat::C::WholeBytes, copied as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::whole(from, copied, started.elapsed().as_micros() as u64);
+        copied
     }
 
 }
@@ -7351,7 +7420,8 @@ fn refresh_hash_extend(hash: u64, bytes: &[u8]) -> u64 {
 
 #[cfg(all(test, windows))]
 mod refresh_audit_tests {
-    use super::{RefreshAudit, Shadow};
+    use super::{NOT_WATCHED, RefreshAudit, Shadow};
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
@@ -7384,6 +7454,74 @@ mod refresh_audit_tests {
         unsafe { (source as *mut u8).write_volatile(0x42) };
         assert_eq!(shadow.audit_refresh(source, LEN), RefreshAudit::Mismatch);
 
+        // SAFETY: both reservations were created by this test and are released once.
+        unsafe {
+            let _ = VirtualFree(source as *mut _, 0, MEM_RELEASE);
+            let _ = VirtualFree(data.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn unwatched_refresh_copies_only_changed_pages_and_can_roll_back() {
+        const PAGE: usize = 4096;
+        const LEN: usize = 3 * PAGE;
+        // SAFETY: fresh reservations owned by this test.
+        let source = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // SAFETY: fresh reservations owned by this test.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_ne!(source, 0);
+        assert!(!data.is_null());
+        // SAFETY: both allocations cover all three pages for this test.
+        unsafe {
+            std::ptr::write_bytes(source as *mut u8, 0x11, PAGE);
+            std::ptr::write_bytes((source + PAGE) as *mut u8, 0x22, PAGE);
+            std::ptr::write_bytes((source + 2 * PAGE) as *mut u8, 0x33, PAGE);
+            std::ptr::copy_nonoverlapping(source as *const u8, data, LEN);
+        }
+        let shadow = Shadow::unbacked(source as u64, data, LEN as u64, false);
+        shadow.watched.store(NOT_WATCHED, Ordering::Relaxed);
+
+        assert_eq!(shadow.update_unwatched(source, source + LEN, true), 0);
+        // SAFETY: the second source page remains committed and belongs to this test.
+        unsafe { ((source + PAGE) as *mut u8).write_volatile(0x44) };
+        assert_eq!(shadow.update_unwatched(source, source + LEN, true), PAGE);
+        // SAFETY: `data` remains allocated and writable for LEN bytes.
+        unsafe {
+            assert_eq!(*data.add(PAGE), 0x44);
+            ((source + 2 * PAGE) as *mut u8).write_volatile(0x55);
+        }
+        assert_eq!(shadow.update_unwatched(source, source + LEN, false), LEN);
+        // SAFETY: both allocations remain valid until the release below.
+        unsafe {
+            assert_eq!(*data.add(2 * PAGE), 0x55);
+            let _ = VirtualFree(source as *mut _, 0, MEM_RELEASE);
+            let _ = VirtualFree(data.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn unwatched_refresh_handles_uncommitted_pages() {
+        const PAGE: usize = 4096;
+        const LEN: usize = 3 * PAGE;
+        // SAFETY: fresh reservations owned by this test.
+        let source = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // SAFETY: fresh reservations owned by this test.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_ne!(source, 0);
+        assert!(!data.is_null());
+        // SAFETY: the test owns the reservation and decommits only its middle page.
+        unsafe {
+            std::ptr::write_bytes(source as *mut u8, 0x31, PAGE);
+            std::ptr::write_bytes((source + 2 * PAGE) as *mut u8, 0x73, PAGE);
+            assert_ne!(VirtualFree((source + PAGE) as *mut _, PAGE, MEM_DECOMMIT), 0);
+        }
+        let mut bytes = vec![0u8; LEN];
+        let _ = crate::host::read_there(source as *const u8, &mut bytes);
+        // SAFETY: `data` is a writable allocation of LEN bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, LEN) };
+        let shadow = Shadow::unbacked(source as u64, data, LEN as u64, false);
+        shadow.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        assert_eq!(shadow.update_unwatched(source, source + LEN, true), 0);
         // SAFETY: both reservations were created by this test and are released once.
         unsafe {
             let _ = VirtualFree(source as *mut _, 0, MEM_RELEASE);

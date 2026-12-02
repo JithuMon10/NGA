@@ -13604,7 +13604,7 @@ fn front_sift() -> bool {
     refresh_elision_enabled() && crate::toggled!("VICTORY_FRONT_SIFT")
 }
 
-fn refresh_elision_enabled() -> bool {
+pub(crate) fn refresh_elision_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| refresh_elision_value(std::env::var("NGA_REFRESH_ELIDE").ok().as_deref()))
 }
@@ -13613,7 +13613,7 @@ fn refresh_elision_value(value: Option<&str>) -> bool {
     value != Some("0")
 }
 
-fn verify_elided_refresh() -> bool {
+pub(crate) fn verify_elided_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NGA_VERIFY_ELIDED_REFRESH").is_some_and(|value| value == "1"))
 }
@@ -13654,7 +13654,7 @@ fn refresh_is_clean(shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], fr
     clean && verify_clean_refresh(shadow, from, to)
 }
 
-fn verify_clean_refresh(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+pub(crate) fn verify_clean_refresh(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     if !verify_refresh_sample() {
         return true;
     }
