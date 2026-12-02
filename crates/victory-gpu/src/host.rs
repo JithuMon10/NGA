@@ -13611,6 +13611,76 @@ fn front_sift() -> bool {
     crate::toggled!("VICTORY_FRONT_SIFT")
 }
 
+fn refresh_elision_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NGA_REFRESH_ELIDE").is_none_or(|value| value != "0"))
+}
+
+fn verify_elided_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NGA_VERIFY_ELIDED_REFRESH").is_some_and(|value| value == "1"))
+}
+
+fn verify_refresh_sample() -> bool {
+    if !verify_elided_refresh() {
+        return false;
+    }
+    static SAMPLE: OnceLock<u64> = OnceLock::new();
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let every = *SAMPLE.get_or_init(|| {
+        std::env::var("NGA_VERIFY_SAMPLE").ok().and_then(|value| value.parse().ok()).unwrap_or(1).max(1)
+    });
+    refresh_sampled(SEEN.fetch_add(1, Ordering::Relaxed), every)
+}
+
+fn refresh_sampled(index: u64, every: u64) -> bool {
+    index.is_multiple_of(every.max(1))
+}
+
+fn audit_requires_refresh(audit: crate::shadow::RefreshAudit) -> bool {
+    audit != crate::shadow::RefreshAudit::Match
+}
+
+fn refresh_is_clean(shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if !refresh_elision_enabled() {
+        return false;
+    }
+    let clean = shadow.nothing_new_with(ahead, from, to - from);
+    if !clean || !verify_refresh_sample() {
+        return clean;
+    }
+    match shadow.audit_refresh(from, to - from) {
+        crate::shadow::RefreshAudit::Match => true,
+        crate::shadow::RefreshAudit::Race => {
+            tracing::debug!(from, to, "refresh verification observed a changing source; refreshing range");
+            !audit_requires_refresh(crate::shadow::RefreshAudit::Race)
+        }
+        crate::shadow::RefreshAudit::Mismatch => {
+            tracing::warn!(from, to, "refresh verification found an elided range mismatch; refreshing range");
+            !audit_requires_refresh(crate::shadow::RefreshAudit::Mismatch)
+        }
+    }
+}
+
+#[cfg(test)]
+mod refresh_elision_tests {
+    use super::{audit_requires_refresh, refresh_sampled};
+    use crate::shadow::RefreshAudit;
+
+    #[test]
+    fn verification_sampling_selects_one_in_n() {
+        assert_eq!((0..8).filter(|&i| refresh_sampled(i, 4)).collect::<Vec<_>>(), [0, 4]);
+        assert!(refresh_sampled(7, 0));
+    }
+
+    #[test]
+    fn audit_mismatches_and_races_force_a_refresh() {
+        assert!(!audit_requires_refresh(RefreshAudit::Match));
+        assert!(audit_requires_refresh(RefreshAudit::Race));
+        assert!(audit_requires_refresh(RefreshAudit::Mismatch));
+    }
+}
+
 /// [`front_sift`]: filters `(span_idx, from, to)` entries in parallel using
 /// 64-item scoped chunks and a pre-snapshotted `ahead` list (zero `Arc<Shadow>`
 /// clones and zero journal locks per span), preserving order in place.
@@ -13625,7 +13695,7 @@ fn sift_indexed(
     crate::shadow::wide_each_scoped(dirty.len(), SIFT_CHUNK, &|lo, hi| {
         for i in lo..hi {
             let (idx, from, to) = dirty[i];
-            if !spans[idx].0.nothing_new_with(ahead, from, to - from) {
+            if !refresh_is_clean(&spans[idx].0, ahead, from, to) {
                 keep[i].store(true, Ordering::Relaxed);
             }
         }
@@ -13656,7 +13726,7 @@ fn sift_spans(
     crate::shadow::wide_each_scoped(spans.len(), SIFT_CHUNK, &|lo, hi| {
         for i in lo..hi {
             let (shadow, from, to) = &spans[i];
-            if !shadow.nothing_new_with(ahead, *from, *to - *from) {
+            if !refresh_is_clean(shadow, ahead, *from, *to) {
                 keep[i].store(true, Ordering::Relaxed);
             }
         }
@@ -14043,7 +14113,13 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let clean = crate::watch::light()
+            && if verify_elided_refresh() {
+                refresh_is_clean(&shadow, &[], from, to)
+            } else {
+                refresh_elision_enabled() && shadow.nothing_new(from, to - from)
+            };
+        if !clean {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -14158,7 +14234,7 @@ impl Batch {
                 };
                 all += 1;
                 self.ahead.insert(key, (from, to));
-                if !shadow.nothing_new_with(ahead_snap, from, to - from) {
+                if !refresh_is_clean(shadow, ahead_snap, from, to) {
                     self.front_dirty.push((span_idx, from, to));
                 }
             }
@@ -14282,7 +14358,7 @@ impl Batch {
         if !due.is_empty() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             let ahead_snap = &self.ahead_snap;
-            due.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+            due.retain(|(shadow, from, to)| !refresh_is_clean(shadow, ahead_snap, *from, *to));
         }
         if due.is_empty() {
             let ns = started.elapsed().as_nanos() as u64;
@@ -14412,17 +14488,21 @@ impl Batch {
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut snapped = false;
-        if light && (self.refreshes.len() <= FEW || batch) {
+        if light && refresh_elision_enabled() && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             if batch {
-                let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                self.refreshes.retain(|_| !same.next().unwrap_or(false));
+                if verify_elided_refresh() {
+                    self.refreshes.retain(|(shadow, from, to)| !refresh_is_clean(shadow, &[], *from, *to));
+                } else {
+                    let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
+                    self.refreshes.retain(|_| !same.next().unwrap_or(false));
+                }
             } else {
                 crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
                 snapped = true;
                 let ahead_snap = &self.ahead_snap;
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
+                self.refreshes.retain(|(shadow, from, to)| !refresh_is_clean(shadow, ahead_snap, *from, *to));
             }
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -14496,7 +14576,7 @@ impl Batch {
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                        if check_noop && refresh_is_clean(shadow, ahead_snap, *from, *to) {
                             noops += 1;
                             continue;
                         }
@@ -14524,7 +14604,7 @@ impl Batch {
             let ahead_snap = &self.ahead_snap;
             let mut noops = 0u64;
             for (shadow, from, to) in &self.refreshes {
-                if shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
+                if refresh_is_clean(shadow, ahead_snap, *from, *to) {
                     noops += 1;
                     continue;
                 }

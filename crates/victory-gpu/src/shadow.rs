@@ -7104,6 +7104,38 @@ impl Shadow {
         same
     }
 
+    /// Checks whether a range reported clean still agrees with its host copy.
+    pub(crate) fn audit_refresh(&self, address: usize, len: usize) -> RefreshAudit {
+        if self.place.is_some() {
+            return RefreshAudit::Match;
+        }
+        let start = self.start as usize;
+        let from = address.max(start);
+        let to = address.saturating_add(len).min((self.start + self.len) as usize);
+        if from >= to {
+            return RefreshAudit::Match;
+        }
+        // SAFETY: the host range lies inside this live shadow allocation; its guest range lies within the mapped source tracked by this shadow.
+        let (host, guest) = unsafe {
+            (
+                std::slice::from_raw_parts(self.data.add(from - start), to - from),
+                std::slice::from_raw_parts(from as *const u8, to - from),
+            )
+        };
+        let first = (refresh_hash(guest), refresh_hash(host));
+        if first.0 == first.1 {
+            return RefreshAudit::Match;
+        }
+        let second = (refresh_hash(guest), refresh_hash(host));
+        if second.0 == second.1 {
+            RefreshAudit::Match
+        } else if first != second {
+            RefreshAudit::Race
+        } else {
+            RefreshAudit::Mismatch
+        }
+    }
+
     /// What [`Shadow::nothing_new`] of `[from, to)` reads under this copy's
     /// locks: the answer, or the range cut to the buffer with its pages'
     /// notes from `copied`, for [`nothing_new_all`] to answer
@@ -7293,6 +7325,19 @@ impl Shadow {
         to - from
     }
 
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefreshAudit {
+    Match,
+    Race,
+    Mismatch,
+}
+
+fn refresh_hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched

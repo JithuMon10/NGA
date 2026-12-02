@@ -79,14 +79,14 @@ impl Policy {
             },
             Tier::Elevated => Self {
                 tier,
-                window_idle_ms: 5_000,
+                window_idle_ms: 7_500,
                 soft_texture_pct: 62,
                 prefetch_cap_bytes: 48 * MIB,
                 trim_spares: true,
             },
             Tier::Critical => Self {
                 tier,
-                window_idle_ms: 2_000,
+                window_idle_ms: 5_000,
                 soft_texture_pct: 52,
                 prefetch_cap_bytes: 16 * MIB,
                 trim_spares: true,
@@ -99,6 +99,7 @@ impl Policy {
 pub(crate) struct Sample {
     pub(crate) vram_budget: u64,
     pub(crate) vram_used: u64,
+    pub(crate) reclaimable_pool_slack: u64,
     pub(crate) commit_free: u64,
     pub(crate) feature_reserve: u64,
     pub(crate) now_ms: u64,
@@ -109,7 +110,9 @@ impl Sample {
         if self.vram_budget == 0 {
             return 0;
         }
-        let effective = self.vram_used.saturating_add(self.feature_reserve);
+        let effective = self.vram_used
+            .saturating_sub(self.reclaimable_pool_slack)
+            .saturating_add(self.feature_reserve);
         ((u128::from(effective) * 100) / u128::from(self.vram_budget)).min(200) as u64
     }
 }
@@ -341,6 +344,7 @@ pub(crate) fn tick(memory: Option<[u64; 4]>, now_ms: u64) {
     let sample = Sample {
         vram_budget: budget,
         vram_used: used,
+        reclaimable_pool_slack: crate::pool::texture_room(),
         commit_free,
         feature_reserve: feature_reserve_bytes(),
         now_ms,
@@ -381,6 +385,7 @@ mod tests {
         Sample {
             vram_budget: budget,
             vram_used: budget / 100 * pct_of_8g,
+            reclaimable_pool_slack: 0,
             commit_free: commit_mb * MIB,
             feature_reserve: 0,
             now_ms,
@@ -416,10 +421,31 @@ mod tests {
         let s = Sample {
             vram_budget: 8 * GIB,
             vram_used: 5_800 * MIB,
+            reclaimable_pool_slack: 0,
             commit_free: 10 * GIB,
             feature_reserve: 640 * MIB,
             now_ms: 0,
         };
         assert!(s.effective_vram_pct() >= 78);
+    }
+
+    #[test]
+    fn reclaimable_texture_pool_slack_is_not_pressure() {
+        let s = Sample {
+            vram_budget: 8 * GIB,
+            vram_used: 7_000 * MIB,
+            reclaimable_pool_slack: 1_696 * MIB,
+            commit_free: 10 * GIB,
+            feature_reserve: 0,
+            now_ms: 0,
+        };
+        assert_eq!(s.effective_vram_pct(), 64);
+    }
+
+    #[test]
+    fn policies_preserve_idle_windows_across_tiers() {
+        assert_eq!(Policy::for_tier(Tier::Normal).window_idle_ms, 10_000);
+        assert_eq!(Policy::for_tier(Tier::Elevated).window_idle_ms, 7_500);
+        assert_eq!(Policy::for_tier(Tier::Critical).window_idle_ms, 5_000);
     }
 }

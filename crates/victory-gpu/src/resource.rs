@@ -3473,7 +3473,7 @@ pub(crate) fn let_go_idle() {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
             let soft_idle = if crate::governor::enabled() {
-                crate::governor::current_policy().window_idle_ms.min(SOFT_IDLE_MS)
+                crate::governor::current_policy().window_idle_ms.max(5_000).min(SOFT_IDLE_MS)
             } else {
                 SOFT_IDLE_MS
             };
@@ -9340,7 +9340,7 @@ float4 lit() : SV_Target { return 1.0; }
 
     #[test]
     fn soft_keep_for_respects_governor_critical_idle() {
-        assert_eq!(soft_keep_for(3_500, 3_000, (600_000, u64::MAX), 2_000), (2_000, 500));
-        assert_eq!(soft_keep_for(2_500, 3_000, (600_000, u64::MAX), 2_000), (600_000, u64::MAX));
+        assert_eq!(soft_keep_for(3_500, 3_000, (600_000, u64::MAX), 5_000), (5_000, 500));
+        assert_eq!(soft_keep_for(2_500, 3_000, (600_000, u64::MAX), 5_000), (600_000, u64::MAX));
     }
 }
