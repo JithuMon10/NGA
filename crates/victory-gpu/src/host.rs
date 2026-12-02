@@ -1,4 +1,4 @@
-﻿//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
+//! The host GPU: one D3D12 device and direct queue (decision 0007), and a
 //! window to present on.
 //!
 //! shortcut: every submission is waited for, so CPU and GPU never overlap
@@ -945,13 +945,6 @@ fn sweep() {
     uav_pool::sweep_uav_spare();
     let video = host().and_then(|h| h.video_memory());
     crate::governor::tick(video, now_ms());
-    if !pressured && crate::governor::current_policy().trim_spares {
-        trim_spare_uploads();
-        trim_spare_chunks();
-        crate::texback::sweep_read_backs();
-        send::trim();
-        crate::texture::trim_spare_linear();
-    }
     crate::pool::room(video);
     memory_now(video);
     crate::pipeline::trim_library();

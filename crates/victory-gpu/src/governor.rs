@@ -214,21 +214,27 @@ impl Drop for DxgiBudgetWatch {
 }
 
 fn explicit_switch() -> Option<bool> {
-    for name in ["NGA_GOVERNOR", "VICTORY_GOVERNOR"] {
-        if let Some(val) = std::env::var_os(name) {
-            if val == "0" {
-                return Some(false);
-            }
-            if val == "1" {
-                return Some(true);
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        for name in ["NGA_GOVERNOR", "VICTORY_GOVERNOR"] {
+            if let Some(val) = std::env::var_os(name) {
+                if val == "0" {
+                    return Some(false);
+                }
+                if val == "1" {
+                    return Some(true);
+                }
             }
         }
-    }
-    None
+        None
+    })
 }
 
 fn is_compact_ram() -> bool {
-    crate::residency::memory_status().is_some_and(|s| s.ullTotalPhys <= COMPACT_HOST_RAM_MAX)
+    static COMPACT_RAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPACT_RAM.get_or_init(|| {
+        crate::residency::memory_status().is_some_and(|s| s.ullTotalPhys <= COMPACT_HOST_RAM_MAX)
+    })
 }
 
 fn is_compact_vram() -> bool {
