@@ -898,12 +898,16 @@ fn ahead_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
         let asked = std::env::var("VICTORY_AHEAD_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let gap = asked.map_or(AHEAD_GAP, gap_pages);
+        let gap = ahead_gap_value(asked, crate::host::refresh_elision_enabled());
         if asked.is_some() {
             tracing::info!(kb = gap * (PAGE >> 10), "ranges asked ahead are joined over this gap (VICTORY_AHEAD_GAP_KB)");
         }
         gap
     })
+}
+
+fn ahead_gap_value(asked_kb: Option<usize>, refresh_elide: bool) -> usize {
+    asked_kb.map_or_else(|| if refresh_elide { (16 << 20) / PAGE } else { AHEAD_GAP }, gap_pages)
 }
 
 /// A gap of `kb` KiB in pages.
@@ -4871,6 +4875,19 @@ mod tests {
         assert_eq!(ahead_runs(&[(0, 2), (2, 3)], 0), [(0, 2, 0, 3)]);
         assert_eq!(ahead_runs(&[(0, AHEAD_MAX), (AHEAD_MAX, AHEAD_MAX + 1)], 8 * mib).len(), 2);
         assert!(ahead_runs(&[], 8 * mib).is_empty());
+    }
+
+    #[test]
+    fn refresh_elision_widens_write_watch_batches_and_rollback_restores_default() {
+        let old = ahead_gap_value(None, false);
+        let wider = ahead_gap_value(None, true);
+        assert_eq!(old, AHEAD_GAP);
+        assert_eq!(wider, 2 * AHEAD_GAP);
+        assert_eq!(ahead_gap_value(Some(512), true), gap_pages(512));
+
+        let pieces = [(0, 1), (1 + gap_pages(12 * 1024), 2 + gap_pages(12 * 1024))];
+        assert_eq!(ahead_runs(&pieces, old).len(), 2);
+        assert_eq!(ahead_runs(&pieces, wider).len(), 1);
     }
 
     #[test]

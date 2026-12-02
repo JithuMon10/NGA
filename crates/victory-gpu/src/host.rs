@@ -13646,12 +13646,27 @@ fn refresh_job_count(dirty: usize, due: usize, chunk: usize) -> usize {
     due + dirty.div_ceil(chunk.max(1))
 }
 
+fn note_refresh_skipped(bytes: usize) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::Skipped, 1);
+        add(C::SkippedBytes, bytes as u64);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = bytes;
+}
+
 fn refresh_is_clean(shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], from: usize, to: usize) -> bool {
     if !refresh_elision_enabled() {
         return false;
     }
     let clean = shadow.nothing_new_with(ahead, from, to - from);
-    clean && verify_clean_refresh(shadow, from, to)
+    let clean = clean && verify_clean_refresh(shadow, from, to);
+    if clean {
+        note_refresh_skipped(to - from);
+    }
+    clean
 }
 
 pub(crate) fn verify_clean_refresh(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
@@ -14301,7 +14316,11 @@ impl Batch {
                 .into_iter();
                 self.front_dirty.retain(|&(idx, from, to)| {
                     let clean = same.next().unwrap_or(false);
-                    !clean || verify_elided_refresh() && !verify_clean_refresh(&self.spans[idx].0, from, to)
+                    let clean = clean && (!verify_elided_refresh() || verify_clean_refresh(&self.spans[idx].0, from, to));
+                    if clean {
+                        note_refresh_skipped(to - from);
+                    }
+                    !clean
                 });
                 let skipped = (all - self.front_dirty.len()) as u64;
                 if skipped != 0 {
@@ -14546,7 +14565,13 @@ impl Batch {
                     self.refreshes.retain(|(shadow, from, to)| !refresh_is_clean(shadow, &[], *from, *to));
                 } else {
                     let mut same = crate::shadow::nothing_new_all(self.refreshes.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
-                    self.refreshes.retain(|_| !same.next().unwrap_or(false));
+                    self.refreshes.retain(|(_, from, to)| {
+                        let clean = same.next().unwrap_or(false);
+                        if clean {
+                            note_refresh_skipped(to - from);
+                        }
+                        !clean
+                    });
                 }
             } else {
                 crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
