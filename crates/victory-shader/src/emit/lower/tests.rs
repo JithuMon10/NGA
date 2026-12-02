@@ -39,6 +39,45 @@ fn the_code_table_starts_after_the_instructions() {
     assert_eq!(code_table_start(&p, &[&fixed_after], 12), 12);
 }
 
+#[test]
+fn unaligned_code_halfwords_join_adjacent_dwords() {
+    let bytes = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+    let words = [
+        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        u32::from_le_bytes(bytes[4..].try_into().unwrap()),
+    ];
+    let mut module = super::super::bitcode::Module::default();
+    let block = module.new_block();
+    for offset in 0..4usize {
+        let shift = (offset as u32) * 8;
+        let (low, high, shift) = (module.i32(words[0]), module.i32(words[1]), module.i32(shift));
+        let joined = super::merge_unaligned_code_words(&mut module, block, low, high, shift);
+        let actual = module.int_value(joined).unwrap() as u16;
+        let expected = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        assert_eq!(actual, expected, "byte offset {offset}");
+    }
+    let offset = 3usize;
+    let (low, high, shift) = (
+        module.i32(words[0]),
+        module.i32(words[1]),
+        module.i32((offset as u32) * 8),
+    );
+    let joined = super::merge_unaligned_code_words(&mut module, block, low, high, shift);
+    let signed = (module.int_value(joined).unwrap() as u16 as i16) as i32;
+    assert_eq!(signed, i16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as i32);
+
+    let i32t = module.int(32);
+    let (low, high, shift) = (module.undef(i32t), module.undef(i32t), module.undef(i32t));
+    let dynamic = super::merge_unaligned_code_words(
+        &mut module,
+        block,
+        low,
+        high,
+        shift,
+    );
+    assert!(module.int_value(dynamic).is_none());
+}
+
 /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
 /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
 /// per wave. Without the branch marked, no meet is emitted in the divergent block.

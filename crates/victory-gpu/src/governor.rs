@@ -73,21 +73,21 @@ impl Policy {
             Tier::Normal => Self {
                 tier,
                 window_idle_ms: 10_000,
-                soft_texture_pct: 64,
+                soft_texture_pct: 70,
                 prefetch_cap_bytes: 128 * MIB,
                 trim_spares: false,
             },
             Tier::Elevated => Self {
                 tier,
                 window_idle_ms: 7_500,
-                soft_texture_pct: 48,
+                soft_texture_pct: 58,
                 prefetch_cap_bytes: 48 * MIB,
                 trim_spares: true,
             },
             Tier::Critical => Self {
                 tier,
                 window_idle_ms: 5_000,
-                soft_texture_pct: 32,
+                soft_texture_pct: 46,
                 prefetch_cap_bytes: 16 * MIB,
                 trim_spares: true,
             },
@@ -145,26 +145,26 @@ impl State {
 
         let target = match self.tier {
             Tier::Normal => {
-                if pct >= 88 || commit < 2_560 * MIB || phys < 1_280 * MIB {
+                if pct >= 88 || commit < 2_560 * MIB || phys < 1_024 * MIB {
                     Tier::Critical
-                } else if pct >= 78 || commit < 6_144 * MIB || phys < 2_048 * MIB {
+                } else if pct >= 78 || commit < 6_144 * MIB || phys < 1_664 * MIB {
                     Tier::Elevated
                 } else {
                     Tier::Normal
                 }
             }
             Tier::Elevated => {
-                if pct >= 88 || commit < 2_560 * MIB || phys < 1_280 * MIB {
+                if pct >= 88 || commit < 2_560 * MIB || phys < 1_024 * MIB {
                     Tier::Critical
-                } else if dwelled && pct < 74 && commit >= 7_168 * MIB && phys >= 2_560 * MIB {
+                } else if dwelled && pct < 74 && commit >= 7_168 * MIB && phys >= 2_176 * MIB {
                     Tier::Normal
                 } else {
                     Tier::Elevated
                 }
             }
             Tier::Critical => {
-                if dwelled && pct < 84 && commit >= 3_584 * MIB && phys >= 1_664 * MIB {
-                    if pct < 74 && commit >= 7_168 * MIB && phys >= 2_560 * MIB {
+                if dwelled && pct < 84 && commit >= 3_584 * MIB && phys >= 1_408 * MIB {
+                    if pct < 74 && commit >= 7_168 * MIB && phys >= 2_176 * MIB {
                         Tier::Normal
                     } else {
                         Tier::Elevated
@@ -465,15 +465,15 @@ mod tests {
     fn physical_ram_pressure_triggers_critical_and_hysteresis() {
         let mut st = State::default();
         let mut s = sample(50, 16_384, 100);
-        s.phys_free = 1_024 * MIB;
+        s.phys_free = 900 * MIB;
         assert_eq!(st.update(s), Some((Tier::Normal, Tier::Critical)));
 
         s.now_ms = 2_500;
-        s.phys_free = 1_800 * MIB;
+        s.phys_free = 1_500 * MIB;
         assert_eq!(st.update(s), Some((Tier::Critical, Tier::Elevated)));
 
         s.now_ms = 5_000;
-        s.phys_free = 3_072 * MIB;
+        s.phys_free = 2_500 * MIB;
         assert_eq!(st.update(s), Some((Tier::Elevated, Tier::Normal)));
     }
 }

@@ -1347,6 +1347,38 @@ pub(super) fn code_table_after() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_AFTER").is_some_and(|v| v == "1"))
 }
 
+fn merge_unaligned_code_words(
+    m: &mut super::bitcode::Module,
+    block: usize,
+    low: V,
+    high: V,
+    shift: V,
+) -> V {
+    if let (Some(low), Some(high), Some(shift)) = (
+        m.int_value(low),
+        m.int_value(high),
+        m.int_value(shift),
+    ) {
+        let shift = shift as u32 & 31;
+        let value = if shift == 0 {
+            low as u32
+        } else {
+            (low as u32 >> shift) | ((high as u32) << (32 - shift))
+        };
+        return m.i32(value);
+    }
+    let zero = m.i32(0);
+    let thirty_two = m.i32(32);
+    let upper_shift = m.bin(block, Bin::Sub, thirty_two, shift);
+    let thirty_one = m.i32(31);
+    let upper_shift = m.bin(block, Bin::And, upper_shift, thirty_one);
+    let upper = m.bin(block, Bin::Shl, high, upper_shift);
+    let lower = m.bin(block, Bin::LShr, low, shift);
+    let joined = m.bin(block, Bin::Or, lower, upper);
+    let aligned = m.cmp(block, pred::EQ, shift, zero);
+    m.select(block, aligned, low, joined)
+}
+
 impl<'a> Lower<'a> {
     #[cfg(test)]
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
@@ -2042,13 +2074,19 @@ impl<'a> Lower<'a> {
                     dword(self, at)?
                 }
                 Some((width, signed)) => {
-                    // shortcut: the field is taken not to cross a dword.
                     let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
                     let at = self.s.m.bin(c, Bin::And, off, not3);
                     let w = dword(self, at)?;
                     let byte = self.s.m.bin(c, Bin::And, off, three);
                     let sh = self.s.m.bin(c, Bin::Shl, byte, three);
-                    let x = self.s.m.bin(c, Bin::LShr, w, sh);
+                    let x = if h.is_none() && width == 16 {
+                        let four = self.s.m.i32(4);
+                        let at_next = self.s.m.bin(c, Bin::Add, at, four);
+                        let next = dword(self, at_next)?;
+                        merge_unaligned_code_words(&mut self.s.m, c, w, next, sh)
+                    } else {
+                        self.s.m.bin(c, Bin::LShr, w, sh)
+                    };
                     let left = self.s.m.i32(32 - width);
                     let x = self.s.m.bin(c, Bin::Shl, x, left);
                     self.s
