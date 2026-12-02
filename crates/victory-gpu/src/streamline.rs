@@ -1267,7 +1267,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             // Only while frame generation is on: ready but off, Reflex's
             // pacing put our submitting thread to sleep in the present
             // (about a sixth of its time), with the card idle behind it.
-            if framegen_times() != 0 {
+            if framegen_times() != 0 && reflex_sleep_enabled() {
                 set_reflex(&functions, true);
                 calls().reflex_on = true;
             }
@@ -1280,6 +1280,29 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+/// Whether Reflex low-latency sleep mode is allowed when Frame Generation is active.
+/// `NGA_REFLEX_SLEEP=0` keeps `REFLEX_OFF` while continuing to send PCL pacing markers.
+fn reflex_sleep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        for name in ["NGA_REFLEX_SLEEP", "VICTORY_REFLEX_SLEEP"] {
+            if let Some(v) = std::env::var_os(name) {
+                if v == "0" {
+                    return false;
+                }
+                if v == "1" {
+                    return true;
+                }
+            }
+        }
+        true
+    })
+}
+
+fn reflex_wanted(framegen_wanted: u32, sleep_enabled: bool) -> bool {
+    framegen_wanted != 0 && sleep_enabled
 }
 
 /// Reflex low latency on (frame generation needs it) or off.
@@ -2743,9 +2766,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         }
     }
     let wanted = framegen_wanted();
-    if (wanted != 0) != calls.reflex_on {
-        set_reflex(functions, wanted != 0);
-        calls.reflex_on = wanted != 0;
+    let reflex_on = reflex_wanted(wanted, reflex_sleep_enabled());
+    if reflex_on != calls.reflex_on {
+        set_reflex(functions, reflex_on);
+        calls.reflex_on = reflex_on;
     }
     crate::governor::set_features(DLSS_READY.load(Acquire), wanted != 0);
     let on = on && wanted != 0;
@@ -3576,6 +3600,13 @@ mod tests {
     use super::*;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn reflex_sleep_decoupling_respects_switch() {
+        assert!(!reflex_wanted(0, true));
+        assert!(reflex_wanted(2, true));
+        assert!(!reflex_wanted(2, false));
+    }
 
     #[test]
     fn submitted_inputs_keep_their_snapshot_until_released() {
