@@ -3374,6 +3374,7 @@ pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// copies against a soft budget of `soft`: under it as they are; over it,
 /// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
 /// card's own rule lets go as well.
+#[cfg(test)]
 fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
     soft_keep_for(filled, soft, kept, SOFT_IDLE_MS)
 }
