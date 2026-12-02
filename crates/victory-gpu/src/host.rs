@@ -13608,12 +13608,16 @@ fn refresh_front() -> bool {
 /// threads then share what copies. Without it the asking ahead takes all of
 /// them, and each is sifted beside the others' copies.
 fn front_sift() -> bool {
-    crate::toggled!("VICTORY_FRONT_SIFT")
+    refresh_elision_enabled() && crate::toggled!("VICTORY_FRONT_SIFT")
 }
 
 fn refresh_elision_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NGA_REFRESH_ELIDE").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| refresh_elision_value(std::env::var("NGA_REFRESH_ELIDE").ok().as_deref()))
+}
+
+fn refresh_elision_value(value: Option<&str>) -> bool {
+    value != Some("0")
 }
 
 fn verify_elided_refresh() -> bool {
@@ -13641,13 +13645,25 @@ fn audit_requires_refresh(audit: crate::shadow::RefreshAudit) -> bool {
     audit != crate::shadow::RefreshAudit::Match
 }
 
+fn has_refresh_work(dirty: usize, due: usize) -> bool {
+    dirty != 0 || due != 0
+}
+
+fn refresh_job_count(dirty: usize, due: usize, chunk: usize) -> usize {
+    due + dirty.div_ceil(chunk.max(1))
+}
+
 fn refresh_is_clean(shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], from: usize, to: usize) -> bool {
     if !refresh_elision_enabled() {
         return false;
     }
     let clean = shadow.nothing_new_with(ahead, from, to - from);
-    if !clean || !verify_refresh_sample() {
-        return clean;
+    clean && verify_clean_refresh(shadow, from, to)
+}
+
+fn verify_clean_refresh(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+    if !verify_refresh_sample() {
+        return true;
     }
     match shadow.audit_refresh(from, to - from) {
         crate::shadow::RefreshAudit::Match => true,
@@ -13664,7 +13680,7 @@ fn refresh_is_clean(shadow: &crate::shadow::Shadow, ahead: &[(usize, usize)], fr
 
 #[cfg(test)]
 mod refresh_elision_tests {
-    use super::{audit_requires_refresh, refresh_sampled};
+    use super::{audit_requires_refresh, has_refresh_work, refresh_elision_value, refresh_job_count, refresh_sampled};
     use crate::shadow::RefreshAudit;
 
     #[test]
@@ -13678,6 +13694,22 @@ mod refresh_elision_tests {
         assert!(!audit_requires_refresh(RefreshAudit::Match));
         assert!(audit_requires_refresh(RefreshAudit::Race));
         assert!(audit_requires_refresh(RefreshAudit::Mismatch));
+    }
+
+    #[test]
+    fn rollback_switch_disables_clean_range_skips() {
+        assert!(refresh_elision_value(None));
+        assert!(refresh_elision_value(Some("1")));
+        assert!(!refresh_elision_value(Some("0")));
+    }
+
+    #[test]
+    fn empty_refresh_work_skips_the_flush_and_worker_dispatch() {
+        assert!(!has_refresh_work(0, 0));
+        assert!(has_refresh_work(1, 0));
+        assert!(has_refresh_work(0, 1));
+        assert_eq!(refresh_job_count(0, 0, 1), 0);
+        assert_eq!(refresh_job_count(1, 0, 1), 1);
     }
 }
 
@@ -13908,6 +13940,12 @@ mod written_spans_tests {
     }
 
     #[test]
+    fn overlapping_refreshes_for_one_copy_coalesce() {
+        use Touch::Refresh;
+        assert_eq!(front_spans([Refresh(9, 10, 20), Refresh(9, 12, 24), Refresh(9, 24, 28)].into_iter()), [(9, 10, 28)]);
+    }
+
+    #[test]
     fn a_submission_is_cut_between_its_lists() {
         // Lists c and e are in neither half's order: they go with the first.
         let Ok([first, second]) = split(vec!['a', 'b', 'c', 'd', 'e'], vec![1, 3, 0], 1) else {
@@ -14076,6 +14114,9 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
@@ -14203,6 +14244,9 @@ impl Batch {
     ) {
         self.front_dirty.clear();
         self.front = true;
+        if !has_refresh_work(self.front_spans.len(), due.len()) {
+            return;
+        }
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
@@ -14215,8 +14259,9 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
-        let parallel_sift = front_sift() && !batch && self.front_spans.len() > FEW;
-        if !batch && !self.front_spans.is_empty() {
+        let elide = refresh_elision_enabled();
+        let parallel_sift = elide && front_sift() && !batch && self.front_spans.len() > FEW;
+        if elide && !batch && !self.front_spans.is_empty() {
             crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
         }
         let mut all = 0usize;
@@ -14234,7 +14279,7 @@ impl Batch {
                 };
                 all += 1;
                 self.ahead.insert(key, (from, to));
-                if !refresh_is_clean(shadow, ahead_snap, from, to) {
+                if !elide || !refresh_is_clean(shadow, ahead_snap, from, to) {
                     self.front_dirty.push((span_idx, from, to));
                 }
             }
@@ -14256,24 +14301,27 @@ impl Batch {
             }
             if parallel_sift {
                 sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
-            } else {
+            } else if elide {
                 let mut same = crate::shadow::nothing_new_all(
                     self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
                 )
                 .into_iter();
-                self.front_dirty.retain(|_| !same.next().unwrap_or(false));
+                self.front_dirty.retain(|&(idx, from, to)| {
+                    let clean = same.next().unwrap_or(false);
+                    !clean || verify_elided_refresh() && !verify_clean_refresh(&self.spans[idx].0, from, to)
+                });
                 let skipped = (all - self.front_dirty.len()) as u64;
                 if skipped != 0 {
                     FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                 }
             }
         }
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
-        if self.front_dirty.is_empty() && due.is_empty() {
+        if !has_refresh_work(self.front_dirty.len(), due.len()) {
             SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
             return;
         }
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
         FRONT[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         lap = std::time::Instant::now();
         let ahead = !kept && self.front_dirty.len() > 1;
@@ -14299,8 +14347,8 @@ impl Batch {
         let chunk = crate::shadow::wide_chunk();
         let dirty = &self.front_dirty;
         let spans = &self.spans;
-        let span_chunks = dirty.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+        let jobs = refresh_job_count(dirty.len(), due.len(), chunk);
+        let run = |lo: usize, hi: usize| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
@@ -14313,7 +14361,12 @@ impl Batch {
                     Self::update(&spans[idx].0, from, to);
                 }
             }
-        });
+        };
+        if jobs == 1 {
+            run(0, 1);
+        } else {
+            crate::shadow::wide_each_scoped(jobs, 1, &run);
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
@@ -14471,13 +14524,14 @@ impl Batch {
         }
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
-        self.flush_all();
-        SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        if self.flush_all() {
+            SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+        }
     }
 
-    fn flush_all(&mut self) {
+    fn flush_all(&mut self) -> bool {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
@@ -14488,6 +14542,9 @@ impl Batch {
         let batch = crate::shadow::new_batch();
         let kept = crate::watch::is_kept();
         let mut snapped = false;
+        if self.refreshes.is_empty() {
+            return false;
+        }
         if light && refresh_elision_enabled() && (self.refreshes.len() <= FEW || batch) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
@@ -14513,6 +14570,7 @@ impl Batch {
         }
         let many = light && self.refreshes.len() > FEW;
         let mut lap = std::time::Instant::now();
+        let mut did_work = true;
         // With an asking kept for the whole submission, the parallel update
         // does the no-op checks itself (PR 3762).
         let sifted = many && !batch && flush_sift() && (!kept || !wide_refresh());
@@ -14525,12 +14583,15 @@ impl Batch {
             self.refreshes = sift_spans(std::mem::take(&mut self.refreshes), &self.ahead_snap);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        if self.refreshes.is_empty() {
+            return false;
+        }
         if many {
             AMONG[0].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
         if self.refreshes.is_empty() {
-            return;
+            return false;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -14556,7 +14617,7 @@ impl Batch {
             AMONG[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
             lap = std::time::Instant::now();
         }
-        let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        let check_noop = light && refresh_elision_enabled() && self.refreshes.len() > FEW && !sifted && !batch;
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -14573,6 +14634,7 @@ impl Batch {
                 }
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
+                let updated = std::sync::atomic::AtomicUsize::new(0);
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
@@ -14581,12 +14643,14 @@ impl Batch {
                             continue;
                         }
                         Self::update(shadow, *from, *to);
+                        updated.fetch_add(1, Ordering::Relaxed);
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 self.refreshes.clear();
+                did_work = !check_noop || updated.load(Ordering::Relaxed) != 0;
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
@@ -14603,17 +14667,20 @@ impl Batch {
             }
             let ahead_snap = &self.ahead_snap;
             let mut noops = 0u64;
+            let mut updated = false;
             for (shadow, from, to) in &self.refreshes {
                 if refresh_is_clean(shadow, ahead_snap, *from, *to) {
                     noops += 1;
                     continue;
                 }
                 Self::update(shadow, *from, *to);
+                updated = true;
             }
             if noops > 0 {
                 FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
             }
             self.refreshes.clear();
+            did_work = updated;
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
@@ -14625,6 +14692,7 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        did_work
     }
 }
 
@@ -14634,7 +14702,7 @@ impl Batch {
 /// is asked for those left only. On by default (`VICTORY_FLUSH_SIFT=0` for
 /// the old behaviour where asking ahead takes all of them).
 fn flush_sift() -> bool {
-    crate::toggled!("VICTORY_FLUSH_SIFT")
+    refresh_elision_enabled() && crate::toggled!("VICTORY_FLUSH_SIFT")
 }
 
 /// Copies title memory at submission. The ranges were checked against their

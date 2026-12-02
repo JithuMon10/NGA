@@ -7115,18 +7115,12 @@ impl Shadow {
         if from >= to {
             return RefreshAudit::Match;
         }
-        // SAFETY: the host range lies inside this live shadow allocation; its guest range lies within the mapped source tracked by this shadow.
-        let (host, guest) = unsafe {
-            (
-                std::slice::from_raw_parts(self.data.add(from - start), to - from),
-                std::slice::from_raw_parts(from as *const u8, to - from),
-            )
-        };
-        let first = (refresh_hash(guest), refresh_hash(host));
+        let mut scratch = vec![0u8; (to - from).min(64 << 10)];
+        let first = self.refresh_hashes(from, to, &mut scratch);
         if first.0 == first.1 {
             return RefreshAudit::Match;
         }
-        let second = (refresh_hash(guest), refresh_hash(host));
+        let second = self.refresh_hashes(from, to, &mut scratch);
         if second.0 == second.1 {
             RefreshAudit::Match
         } else if first != second {
@@ -7134,6 +7128,23 @@ impl Shadow {
         } else {
             RefreshAudit::Mismatch
         }
+    }
+
+    fn refresh_hashes(&self, from: usize, to: usize, scratch: &mut [u8]) -> (u64, u64) {
+        const INITIAL: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut guest = INITIAL;
+        let mut host = INITIAL;
+        let mut offset = 0;
+        while offset < to - from {
+            let n = scratch.len().min(to - from - offset);
+            crate::host::read_there((from + offset) as *const u8, &mut scratch[..n]);
+            guest = refresh_hash_extend(guest, &scratch[..n]);
+            // SAFETY: `self.data` owns the full shadow range and this chunk is inside `[from, to)`.
+            let held = unsafe { std::slice::from_raw_parts(self.data.add(from - self.start as usize + offset), n) };
+            host = refresh_hash_extend(host, held);
+            offset += n;
+        }
+        (guest, host)
     }
 
     /// What [`Shadow::nothing_new`] of `[from, to)` reads under this copy's
@@ -7334,10 +7345,51 @@ pub(crate) enum RefreshAudit {
     Mismatch,
 }
 
-fn refresh_hash(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
-    })
+fn refresh_hash_extend(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3))
+}
+
+#[cfg(all(test, windows))]
+mod refresh_audit_tests {
+    use super::{RefreshAudit, Shadow};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn audit_reads_committed_pages_around_a_hole_safely() {
+        const PAGE: usize = 4096;
+        const LEN: usize = 3 * PAGE;
+        // SAFETY: fresh reservations owned by this test.
+        let source = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // SAFETY: fresh reservation owned by this test.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_ne!(source, 0);
+        assert!(!data.is_null());
+        // SAFETY: the test owns all pages before decommitting the middle page.
+        unsafe {
+            std::ptr::write_bytes(source as *mut u8, 0x31, PAGE);
+            std::ptr::write_bytes((source + 2 * PAGE) as *mut u8, 0x73, PAGE);
+            assert_ne!(VirtualFree((source + PAGE) as *mut _, PAGE, MEM_DECOMMIT), 0);
+        }
+
+        let mut bytes = vec![0u8; LEN];
+        assert_eq!(crate::host::read_there(source as *const u8, &mut bytes), 2 * PAGE);
+        // SAFETY: `data` is a writable allocation of LEN bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, LEN) };
+        let shadow = Shadow::unbacked(source as u64, data, LEN as u64, false);
+        assert_eq!(shadow.audit_refresh(source, LEN), RefreshAudit::Match);
+
+        // SAFETY: the first source page remains committed and belongs to this test.
+        unsafe { (source as *mut u8).write_volatile(0x42) };
+        assert_eq!(shadow.audit_refresh(source, LEN), RefreshAudit::Mismatch);
+
+        // SAFETY: both reservations were created by this test and are released once.
+        unsafe {
+            let _ = VirtualFree(source as *mut _, 0, MEM_RELEASE);
+            let _ = VirtualFree(data.cast(), 0, MEM_RELEASE);
+        }
+    }
 }
 
 /// Diagnostics: what Windows says of memory a copy found not write-watched
