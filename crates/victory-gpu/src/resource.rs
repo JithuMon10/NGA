@@ -3375,12 +3375,16 @@ pub(crate) static SOFT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// the copies idle [`SOFT_IDLE_MS`] go down to it at least, and what the
 /// card's own rule lets go as well.
 fn soft_keep(filled: u64, soft: u64, kept: (u64, u64)) -> (u64, u64) {
+    soft_keep_for(filled, soft, kept, SOFT_IDLE_MS)
+}
+
+fn soft_keep_for(filled: u64, soft: u64, kept: (u64, u64), soft_idle_ms: u64) -> (u64, u64) {
     let (idle_ms, most) = kept;
     if filled <= soft {
         return kept;
     }
     let over = filled - soft;
-    if idle_ms > SOFT_IDLE_MS { (SOFT_IDLE_MS, over) } else { (idle_ms, most.max(over)) }
+    if idle_ms > soft_idle_ms { (soft_idle_ms, over) } else { (idle_ms, most.max(over)) }
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
@@ -3467,7 +3471,12 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most) = match soft {
         Some(soft) => {
             let filled = HOST_TEXTURES[1].load(Relaxed);
-            let kept = soft_keep(filled, soft, (idle_ms, most));
+            let soft_idle = if crate::governor::enabled() {
+                crate::governor::current_policy().window_idle_ms.min(SOFT_IDLE_MS)
+            } else {
+                SOFT_IDLE_MS
+            };
+            let kept = soft_keep_for(filled, soft, (idle_ms, most), soft_idle);
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
             }
@@ -9326,5 +9335,11 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+
+    #[test]
+    fn soft_keep_for_respects_governor_critical_idle() {
+        assert_eq!(soft_keep_for(3_500, 3_000, (600_000, u64::MAX), 2_000), (2_000, 500));
+        assert_eq!(soft_keep_for(2_500, 3_000, (600_000, u64::MAX), 2_000), (600_000, u64::MAX));
     }
 }
