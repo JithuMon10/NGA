@@ -73,21 +73,21 @@ impl Policy {
             Tier::Normal => Self {
                 tier,
                 window_idle_ms: 10_000,
-                soft_texture_pct: 72,
+                soft_texture_pct: 64,
                 prefetch_cap_bytes: 128 * MIB,
                 trim_spares: false,
             },
             Tier::Elevated => Self {
                 tier,
                 window_idle_ms: 7_500,
-                soft_texture_pct: 62,
+                soft_texture_pct: 48,
                 prefetch_cap_bytes: 48 * MIB,
                 trim_spares: true,
             },
             Tier::Critical => Self {
                 tier,
                 window_idle_ms: 5_000,
-                soft_texture_pct: 52,
+                soft_texture_pct: 32,
                 prefetch_cap_bytes: 16 * MIB,
                 trim_spares: true,
             },
@@ -101,6 +101,7 @@ pub(crate) struct Sample {
     pub(crate) vram_used: u64,
     pub(crate) reclaimable_pool_slack: u64,
     pub(crate) commit_free: u64,
+    pub(crate) phys_free: u64,
     pub(crate) feature_reserve: u64,
     pub(crate) now_ms: u64,
 }
@@ -139,30 +140,31 @@ impl State {
     pub(crate) fn update(&mut self, sample: Sample) -> Option<(Tier, Tier)> {
         let pct = sample.effective_vram_pct();
         let commit = sample.commit_free;
+        let phys = sample.phys_free;
         let dwelled = sample.now_ms.saturating_sub(self.entered_ms) >= MIN_UPGRADE_DWELL_MS;
 
         let target = match self.tier {
             Tier::Normal => {
-                if pct >= 88 || commit < 2_560 * MIB {
+                if pct >= 88 || commit < 2_560 * MIB || phys < 1_280 * MIB {
                     Tier::Critical
-                } else if pct >= 78 || commit < 6_144 * MIB {
+                } else if pct >= 78 || commit < 6_144 * MIB || phys < 2_048 * MIB {
                     Tier::Elevated
                 } else {
                     Tier::Normal
                 }
             }
             Tier::Elevated => {
-                if pct >= 88 || commit < 2_560 * MIB {
+                if pct >= 88 || commit < 2_560 * MIB || phys < 1_280 * MIB {
                     Tier::Critical
-                } else if dwelled && pct < 74 && commit >= 7_168 * MIB {
+                } else if dwelled && pct < 74 && commit >= 7_168 * MIB && phys >= 2_560 * MIB {
                     Tier::Normal
                 } else {
                     Tier::Elevated
                 }
             }
             Tier::Critical => {
-                if dwelled && pct < 84 && commit >= 3_584 * MIB {
-                    if pct < 74 && commit >= 7_168 * MIB {
+                if dwelled && pct < 84 && commit >= 3_584 * MIB && phys >= 1_664 * MIB {
+                    if pct < 74 && commit >= 7_168 * MIB && phys >= 2_560 * MIB {
                         Tier::Normal
                     } else {
                         Tier::Elevated
@@ -344,14 +346,15 @@ pub(crate) fn tick(memory: Option<[u64; 4]>, now_ms: u64) {
         return;
     };
     LOCAL_BUDGET.store(budget, Relaxed);
-    let commit_free = crate::residency::memory_status()
-        .map(|m| crate::residency::available_commit(&m))
-        .unwrap_or(u64::MAX);
+    let (phys_free, commit_free) = crate::residency::memory_status()
+        .map(|m| (m.ullAvailPhys, crate::residency::available_commit(&m)))
+        .unwrap_or((u64::MAX, u64::MAX));
     let sample = Sample {
         vram_budget: budget,
         vram_used: used,
         reclaimable_pool_slack: crate::pool::texture_room(),
         commit_free,
+        phys_free,
         feature_reserve: feature_reserve_bytes(),
         now_ms,
     };
@@ -393,6 +396,7 @@ mod tests {
             vram_used: budget / 100 * pct_of_8g,
             reclaimable_pool_slack: 0,
             commit_free: commit_mb * MIB,
+            phys_free: 8 * GIB,
             feature_reserve: 0,
             now_ms,
         }
@@ -429,6 +433,7 @@ mod tests {
             vram_used: 5_800 * MIB,
             reclaimable_pool_slack: 0,
             commit_free: 10 * GIB,
+            phys_free: 8 * GIB,
             feature_reserve: 640 * MIB,
             now_ms: 0,
         };
@@ -442,6 +447,7 @@ mod tests {
             vram_used: 7_000 * MIB,
             reclaimable_pool_slack: 1_696 * MIB,
             commit_free: 10 * GIB,
+            phys_free: 8 * GIB,
             feature_reserve: 0,
             now_ms: 0,
         };
@@ -453,5 +459,21 @@ mod tests {
         assert_eq!(Policy::for_tier(Tier::Normal).window_idle_ms, 10_000);
         assert_eq!(Policy::for_tier(Tier::Elevated).window_idle_ms, 7_500);
         assert_eq!(Policy::for_tier(Tier::Critical).window_idle_ms, 5_000);
+    }
+
+    #[test]
+    fn physical_ram_pressure_triggers_critical_and_hysteresis() {
+        let mut st = State::default();
+        let mut s = sample(50, 16_384, 100);
+        s.phys_free = 1_024 * MIB;
+        assert_eq!(st.update(s), Some((Tier::Normal, Tier::Critical)));
+
+        s.now_ms = 2_500;
+        s.phys_free = 1_800 * MIB;
+        assert_eq!(st.update(s), Some((Tier::Critical, Tier::Elevated)));
+
+        s.now_ms = 5_000;
+        s.phys_free = 3_072 * MIB;
+        assert_eq!(st.update(s), Some((Tier::Elevated, Tier::Normal)));
     }
 }
