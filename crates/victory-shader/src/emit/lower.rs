@@ -103,6 +103,8 @@ pub(crate) struct Lowered {
     /// IR blocks where a group barrier was emitted in place of a meet.
     #[cfg(test)]
     pub group_sync_blocks: Vec<usize>,
+    #[cfg(test)]
+    pub forced_sync_modes: Vec<u32>,
     /// Comparisons and selects in the emitted module, for tests of guarded
     /// accesses.
     #[cfg(test)]
@@ -654,6 +656,8 @@ struct Lower<'a> {
     half_meet_count: u32,
     #[cfg(test)]
     group_sync_blocks: Vec<usize>,
+    #[cfg(test)]
+    forced_sync_modes: Vec<u32>,
     /// The lifted ray queries (`VICTORY_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
@@ -766,12 +770,13 @@ thread_local! {
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_half_meets`].
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_MAX_SYNC_BITS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` while a group of two console waves orders its halves with a per-wave meet
 /// instead of a group barrier, where not every thread of the group arrives.
 pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
-    let was = HALF_MEETS.replace(true);
+    let was = HALF_MEETS.replace(super::max_sync_bits() & super::MAX_SYNC_LDS == 0);
     let r = f();
     HALF_MEETS.set(was);
     r
@@ -1325,6 +1330,39 @@ fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
                 || name == "ds_nop")
 }
 
+fn max_sync_lds_access(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Ds { .. })
+        && !(inst.name().starts_with("ds_swizzle") || inst.name().contains("permute") || inst.name() == "ds_nop")
+}
+
+fn max_sync_lds_read(inst: &Inst) -> bool {
+    max_sync_lds_access(inst) && inst.name().starts_with("ds_read")
+}
+
+fn max_sync_lds_write(inst: &Inst) -> bool {
+    max_sync_lds_access(inst) && !inst.name().starts_with("ds_read")
+}
+
+fn max_sync_uav_read(inst: &Inst) -> bool {
+    let name = inst.name();
+    match inst.fields {
+        Fields::Buffer { lds: false, .. } => name.starts_with("buffer_load"),
+        Fields::Flat { lds: false, .. } => name.starts_with("global_load"),
+        Fields::Image { .. } => name.starts_with("image_load"),
+        _ => false,
+    }
+}
+
+fn max_sync_uav_write(inst: &Inst) -> bool {
+    let name = inst.name();
+    let write = name.contains("store") || name.contains("atomic");
+    write
+        && matches!(
+            inst.fields,
+            Fields::Image { .. } | Fields::Buffer { lds: false, .. } | Fields::Flat { lds: false, .. }
+        )
+}
+
 fn whole_wave_side_effect(inst: &Inst) -> bool {
     has_memory_or_export_side_effect(inst)
         || inst.name() == "s_barrier"
@@ -1745,7 +1783,7 @@ impl<'a> Lower<'a> {
                     }
                     d = idom[d];
                 };
-                if ms.lds_bytes == 0 || dominated {
+                if super::max_sync_bits() & super::MAX_SYNC_GUEST == 0 && (ms.lds_bytes == 0 || dominated) {
                     no_barrier.insert(b);
                 }
             }
@@ -1922,6 +1960,8 @@ impl<'a> Lower<'a> {
             rq_merge_phis: HashMap::new(),
             #[cfg(test)]
             group_sync_blocks: Vec::new(),
+            #[cfg(test)]
+            forced_sync_modes: Vec::new(),
             partial_active: None,
             cube_arrays: cube_arrays(p, x.res),
         }
@@ -2762,6 +2802,8 @@ impl<'a> Lower<'a> {
             half_meets: self.half_meet_count,
             #[cfg(test)]
             group_sync_blocks: self.group_sync_blocks,
+            #[cfg(test)]
+            forced_sync_modes: self.forced_sync_modes,
             #[cfg(test)]
             cmp_preds: self.s.m.cmp_preds(),
             #[cfg(test)]
@@ -4988,13 +5030,24 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        self.emit_barrier(block, meeting_mode());
+    }
+
+    fn emit_barrier(&mut self, block: usize, mode: u32) {
         #[cfg(test)]
         {
-            self.group_barriers += 1;
+            if mode & 1 != 0 {
+                self.group_barriers += 1;
+            }
         }
-        let mode = self.s.m.i32(meeting_mode());
-        let void = self.s.t.void;
+        let (mode, void) = (self.s.m.i32(mode), self.s.t.void);
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn forced_barrier(&mut self, block: usize, mode: u32) {
+        #[cfg(test)]
+        self.forced_sync_modes.push(mode);
+        self.emit_barrier(block, mode);
     }
 
     /// Every thread of the group runs the IR block now being lowered.
@@ -6814,6 +6867,13 @@ impl<'a> Lower<'a> {
             self.exchange_first(inst);
         }
         let effect = has_memory_or_export_side_effect(inst) || name == "s_barrier";
+        let max_sync = super::max_sync_bits();
+        if max_sync & super::MAX_SYNC_LDS != 0
+            && matches!(&self.x.native.io, StageIo::Cs(_) | StageIo::Ms(_))
+            && max_sync_lds_read(inst)
+        {
+            self.forced_barrier(self.cur, 1 | 8);
+        }
         if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
@@ -6849,7 +6909,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
+        let forced_uav_before = max_sync & super::MAX_SYNC_UAV != 0 && self.writes_uavs && max_sync_uav_read(inst);
+        let uav_barrier_emitted = if forced_uav_before || self.uav_before_inst.contains(&(b, i)) {
             self.uav_sync();
             true
         } else if self.uav_fence_before_inst.contains(&(b, i)) {
@@ -6871,15 +6932,22 @@ impl<'a> Lower<'a> {
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
-            Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            Fields::Sopp { .. }
+                if name == "s_barrier"
+                    && self.no_barrier.contains(&b)
+                    && max_sync & super::MAX_SYNC_GUEST == 0 =>
+            {
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let force = max_sync & super::MAX_SYNC_GUEST != 0;
+                let mut mode = if force || self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
-                let waits = match super::group_sync() {
+                let waits = force || match super::group_sync() {
                     0 => false,
                     1 => !self.fence_only.contains(&b),
                     _ => true,
@@ -6887,21 +6955,16 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
-                if waits && self.half_meet && !self.reached_by_group() {
+                if waits && !force && self.half_meet && !self.reached_by_group() {
                     if self.writes_uavs {
                         self.memory_fence();
                     }
                     self.cur = self.order_waves(self.cur, false);
                 } else {
-                    let mode = self.s.m.i32(mode);
-                    let void = self.s.t.void;
-                    self.s
-                        .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-                    if waits {
-                        #[cfg(test)]
-                        {
-                            self.group_barriers += 1;
-                        }
+                    if force {
+                        self.forced_barrier(self.cur, mode);
+                    } else {
+                        self.emit_barrier(self.cur, mode);
                     }
                 }
                 Ok(())
@@ -6935,6 +6998,16 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if r.is_ok()
+            && max_sync & super::MAX_SYNC_LDS != 0
+            && matches!(&self.x.native.io, StageIo::Cs(_) | StageIo::Ms(_))
+            && max_sync_lds_write(inst)
+        {
+            self.forced_barrier(self.cur, 1 | 8);
+        }
+        if r.is_ok() && max_sync & super::MAX_SYNC_UAV != 0 && max_sync_uav_write(inst) {
+            self.uav_sync();
+        }
         if ordered && r.is_ok() {
             self.memory_fence();
         }
@@ -6960,16 +7033,13 @@ impl<'a> Lower<'a> {
     /// cross-half UAV writes before subsequent UAV loads when a console wave64 runs as 32-lane
     /// host waves.
     fn uav_sync(&mut self) {
-        let mode = if super::group_sync() == 0 { 2 } else { 1 | 2 };
-        if mode & 1 != 0 {
-            #[cfg(test)]
-            {
-                self.group_barriers += 1;
-            }
+        let forced = super::max_sync_bits() & super::MAX_SYNC_UAV != 0;
+        let mode = if forced || super::group_sync() != 0 { 1 | 2 } else { 2 };
+        if forced {
+            self.forced_barrier(self.cur, mode);
+        } else {
+            self.emit_barrier(self.cur, mode);
         }
-        let (mode, void) = (self.s.m.i32(mode), self.s.t.void);
-        self.s
-            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory

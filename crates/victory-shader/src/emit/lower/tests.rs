@@ -195,6 +195,60 @@ fn half_meet_orders_a_128_thread_lds_region() {
     }
 }
 
+fn lower_with_max_sync(bits: u8, body: &[u32]) -> Lowered {
+    let previous_bits = super::TEST_MAX_SYNC_BITS.replace(Some(bits));
+    let previous_wave = super::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower_valu_threads(body, true, [64, 1, 1]).expect("64-thread lowered program");
+    super::TEST_HOST_WAVE.set(previous_wave);
+    super::TEST_MAX_SYNC_BITS.set(previous_bits);
+    lowered
+}
+
+#[test]
+fn max_sync_lds_forces_full_sync_in_the_half_meet_route() {
+    let previous = super::TEST_MAX_SYNC_BITS.replace(Some(0));
+    assert!(super::with_half_meets(super::half_meets));
+    super::TEST_MAX_SYNC_BITS.set(Some(1));
+    assert!(!super::with_half_meets(super::half_meets));
+    super::TEST_MAX_SYNC_BITS.set(previous);
+}
+
+#[test]
+fn max_sync_is_absent_by_default_and_forces_lds_barriers_when_selected() {
+    let body = [
+        0x36 << 26 | 0x0D << 18,
+        1 << 8 | 1,
+        0x36 << 26 | 0x36 << 18,
+        2 << 24 | 1,
+    ];
+    let normal = lower_with_max_sync(0, &body);
+    let forced = lower_with_max_sync(1, &body);
+    assert_eq!(normal.wave_size, Some(32));
+    assert!(normal.forced_sync_modes.is_empty());
+    assert_eq!(forced.wave_size, Some(32));
+    assert!(forced.forced_sync_modes.contains(&9), "{:?}", forced.forced_sync_modes);
+}
+
+#[test]
+fn max_sync_forces_uav_and_guest_barrier_modes_in_a_folded_group() {
+    let body = [
+        0xE030_1000,
+        0x8002_0100,
+        0x36 << 26 | 0x0D << 18,
+        1 << 8 | 1,
+        0x36 << 26 | 0x36 << 18,
+        2 << 24 | 1,
+        0xBF8A_0000,
+    ];
+    let uav = lower_with_max_sync(2, &body);
+    assert_eq!(uav.wave_size, Some(32));
+    assert!(uav.forced_sync_modes.iter().filter(|&&mode| mode == 3).count() >= 2, "{:?}", uav.forced_sync_modes);
+
+    let guest = lower_with_max_sync(4, &body);
+    assert_eq!(guest.wave_size, Some(32));
+    assert!(guest.forced_sync_modes.contains(&11), "{:?}", guest.forced_sync_modes);
+}
+
 #[test]
 fn whole_wave_sections_reject_side_effects() {
     let save = 0xBE86_3DC1; // s_or_saveexec_b32 s6, -1
@@ -421,6 +475,16 @@ fn lower_wave(
     used: Vec<UsedResource>,
     wave64: bool,
 ) -> Result<Lowered, crate::ShaderError> {
+    lower_wave_threads(words, layout, used, wave64, [1, 1, 1])
+}
+
+fn lower_wave_threads(
+    words: &[u32],
+    layout: Vec<RootParam>,
+    used: Vec<UsedResource>,
+    wave64: bool,
+    threads: [u32; 3],
+) -> Result<Lowered, crate::ShaderError> {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
     let native = NativeProgram {
@@ -432,7 +496,7 @@ fn lower_wave(
         io: StageIo::Cs(ComputeIo {
             // The layout's user SGPRs (at least two), 512 bytes of LDS.
             rsrc2: 1 << 15 | sgprs.max(2) << 1,
-            threads: [1, 1, 1],
+            threads,
         }),
         code,
     };
@@ -676,6 +740,10 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 }
 
 fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_threads(body, false, [1, 1, 1])
+}
+
+fn lower_valu_threads(body: &[u32], wave64: bool, threads: [u32; 3]) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -703,11 +771,7 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
-        &words,
-        vec![constants, root(RootType::Table, 4, 1)],
-        vec![buffer],
-    )
+    lower_wave_threads(&words, vec![constants, root(RootType::Table, 4, 1)], vec![buffer], wave64, threads)
 }
 
 #[test]
