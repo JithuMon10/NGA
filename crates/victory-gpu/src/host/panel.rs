@@ -1,4 +1,4 @@
-﻿//! Slim vertical Top-Left F3 stats panel (with 2-minute sparkline graphs),
+//! Slim vertical Top-Left F3 stats panel (with 2-minute sparkline graphs),
 //! startup notice banner, and F2 performance advisor, rendered with smooth
 //! anti-aliased Consolas text, 1px drop shadow, and a Neon Sunset color theme.
 
@@ -242,7 +242,7 @@ fn build_rows(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, outpu
         StatRow::Metric { label: "SUBMIT BUSY", value: format!("{:.1} ms", c[0] / 1e3), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "WAITS FOR GPU", value: format!("{:.1} ms", c[3] / 1e3), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "GPU BUSY", value: format!("{:.1} ms", ms - idle), color: theme::TEXT, bold: false, small: false },
-        StatRow::Metric { label: "COPY BACK", value: format!("{:.1} ms", c[6] / 1e3), color: theme::MUTED, bold: false, small: false },
+        StatRow::Metric { label: "COPY BACK", value: format!("{:.1} ms", c[5] / 1e3), color: theme::MUTED, bold: false, small: false },
         StatRow::Divider,
         StatRow::Metric { label: "RAM", value: format!("{:.1} GB", gb(private)), color: theme::TEXT, bold: false, small: false },
         StatRow::Metric { label: "FREE RAM", value: format!("{:.1}/{:.0}G", gb(pc.free), gb(pc.total)), color: free_col, bold: false, small: false },

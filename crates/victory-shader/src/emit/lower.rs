@@ -1,4 +1,4 @@
-﻿//! IR to DXIL, one machine instruction at a time (decision 0003).
+//! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
 //! their operands. Lane masks exist only as the per-lane booleans of
@@ -4058,12 +4058,16 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::S(base + k)).ok_or("an address not in SGPRs")?;
             l.i32_of(v)
         };
-        let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
+        let lo = word(self, 0)?;
+        let mut lo = self.align4(lo);
+        let mut hi = word(self, 1)?;
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-            // An offset register counts up from the address.
+            // An offset register counts up from the address; each component
+            // ignores its low two bits before addition.
             let so = self.operand(inst, &soffset)?;
+            let so = self.align4(so);
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
@@ -4073,9 +4077,7 @@ impl<'a> Lower<'a> {
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            // The console drops the two low bits of the final address.
-            let lo = self.align4(lo);
+            let (lo, hi) = self.address_plus(lo, hi, (offset & !3) + 4 * i32::from(first));
             let (h, byte) = self.memory(lo, hi, None, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -5092,6 +5094,8 @@ impl<'a> Lower<'a> {
         let generation = self.s.m.bin(join, Bin::Add, shared, one);
         let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(join, Term::Br(wait));
+        let (void, fence) = (self.s.t.void, self.s.m.i32(8));
+        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         let polls = self.s.m.phi(wait, i32t);
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
@@ -5104,9 +5108,15 @@ impl<'a> Lower<'a> {
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
         let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
         let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
-        self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
+        let limit = self.s.m.i32(MEETING_POLLS);
+        let more = self.s.m.cmp(ljoin, pred::IULT, polled, limit);
+        let t = self.s.m.bool(true);
+        let not_ready = self.s.m.bin(ljoin, Bin::Xor, ready, t);
+        let again = self.s.m.bin(ljoin, Bin::And, not_ready, more);
+        self.s.m.terminate(ljoin, Term::CondBr(again, wait, done));
         let start = self.s.m.i32(0);
         self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
+        self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
         self.cur = done;
         let who = self.tally_lane(done);
         let guarded = self.begin_guarded(Some(who));

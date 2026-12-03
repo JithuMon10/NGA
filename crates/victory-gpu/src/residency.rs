@@ -180,6 +180,7 @@ fn volume_space(root: &str) -> Option<(u64, u64)> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -213,8 +214,14 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
+}
+
+fn sample_physical(now: u64) -> u64 {
+    let _ = sample_commit(now);
+    AVAILABLE_PHYSICAL.load(Ordering::Relaxed)
 }
 
 /// Whether the shared GPU memory budget is under 10 GiB (7.2 GB on a
@@ -287,7 +294,7 @@ pub(crate) fn limited_host_ram() -> bool {
 /// small: nothing is scaled then, as the launcher did before.
 pub(crate) fn small_host_ram() -> bool {
     static SMALL: OnceLock<bool> = OnceLock::new();
-    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 24 * GIB))
 }
 
 /// The default of a switch whose size follows [`small_host_ram`]: the value
@@ -395,7 +402,9 @@ fn host_texture_idle_for(head: u64, total: u64) -> Option<u64> {
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || sample_commit(now) < 1536 * MIB
+        || sample_physical(now) < 1024 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
