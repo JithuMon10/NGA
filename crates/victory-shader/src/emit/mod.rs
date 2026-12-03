@@ -294,46 +294,6 @@ pub fn group_sync() -> u8 {
     })
 }
 
-const MAX_SYNC_LDS: u8 = 1;
-const MAX_SYNC_UAV: u8 = 2;
-const MAX_SYNC_GUEST: u8 = 4;
-const MAX_SYNC_ALL: u8 = MAX_SYNC_LDS | MAX_SYNC_UAV | MAX_SYNC_GUEST;
-
-/// Bits for additional synchronization barriers used while bisecting lowered programs.
-/// Unset by default; the environment values are part of the translation fingerprint.
-pub(super) fn max_sync_bits() -> u8 {
-    #[cfg(test)]
-    if let Some(bits) = lower::TEST_MAX_SYNC_BITS.with(std::cell::Cell::get) {
-        return bits & MAX_SYNC_ALL;
-    }
-    static BITS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| max_sync_bits_value(
-        std::env::var("NGA_SHADER_MAX_SYNC").ok().as_deref(),
-        std::env::var("NGA_SHADER_MAX_SYNC_BITS").ok().as_deref(),
-    ))
-}
-
-fn max_sync_bits_value(mode: Option<&str>, bits: Option<&str>) -> u8 {
-    if mode.is_some_and(|value| value.trim() == "0") {
-        return 0;
-    }
-    let parsed = bits.and_then(parse_max_sync_mask);
-    match (mode.map(str::trim), parsed) {
-        (_, Some(mask)) => mask & MAX_SYNC_ALL,
-        (Some("1"), None) => MAX_SYNC_ALL,
-        _ => 0,
-    }
-}
-
-fn parse_max_sync_mask(value: &str) -> Option<u8> {
-    let value = value.trim();
-    let parsed = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or_else(|| value.parse::<u32>().ok().or_else(|| u32::from_str_radix(value, 16).ok()), |hex| u32::from_str_radix(hex, 16).ok());
-    parsed.map(|mask| (mask as u8) & MAX_SYNC_ALL)
-}
-
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.
@@ -602,14 +562,6 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
-    }
-    for name in ["NGA_SHADER_MAX_SYNC", "NGA_SHADER_MAX_SYNC_BITS"] {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -1161,8 +1113,7 @@ fn emit_strict(
                         } else {
                             WidenMode::SafeSingleWave
                         };
-                        let forced_lds = max_sync_bits() & MAX_SYNC_LDS != 0;
-                        let again = if defrag && !forced_lds {
+                        let again = if defrag {
                             lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
                         } else {
                             widen(c, native, base, why, mode, wide_on)
@@ -2244,16 +2195,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 #[cfg(test)]
 mod tests {
     use super::bitcode::Attr;
-
-    #[test]
-    fn max_sync_mode_is_off_by_default_and_bits_are_selectable() {
-        assert_eq!(super::max_sync_bits_value(None, None), 0);
-        assert_eq!(super::max_sync_bits_value(Some("1"), None), super::MAX_SYNC_ALL);
-        assert_eq!(super::max_sync_bits_value(None, Some("0x5")), 5);
-        assert_eq!(super::max_sync_bits_value(Some("1"), Some("2")), super::MAX_SYNC_UAV);
-        assert_eq!(super::max_sync_bits_value(Some("0"), Some("7")), 0);
-        assert_eq!(super::max_sync_bits_value(None, Some("invalid")), 0);
-    }
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
