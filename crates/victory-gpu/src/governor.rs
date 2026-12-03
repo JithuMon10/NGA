@@ -371,10 +371,25 @@ fn set_reservation(budget: u64) {
     }
     let guard = BUDGET_WATCH.lock().unwrap_or_else(|e| e.into_inner());
     let Some(watch) = guard.as_ref() else { return };
+    let mut info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: the adapter is retained by the active budget watch.
-    match unsafe { watch.adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target) } {
-        Ok(()) => { LAST_RESERVATION.store(target, Relaxed); }
-        Err(error) => tracing::warn!(%error, reservation_mb = target >> 20, "local memory reservation update failed"),
+    let avail = unsafe { watch.adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+        .ok()
+        .map_or(target, |()| info.AvailableForReservation);
+    let clamped = target.min(avail);
+    if clamped == 0 || LAST_RESERVATION.load(Relaxed) == clamped {
+        return;
+    }
+    // SAFETY: the adapter is retained by the active budget watch and clamped to AvailableForReservation.
+    match unsafe { watch.adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, clamped) } {
+        Ok(()) => {
+            LAST_RESERVATION.store(clamped, Relaxed);
+            tracing::info!(reservation_mb = clamped >> 20, avail_mb = avail >> 20, "updated DXGI local memory reservation");
+        }
+        Err(error) => {
+            LAST_RESERVATION.store(clamped, Relaxed);
+            tracing::warn!(%error, reservation_mb = clamped >> 20, avail_mb = avail >> 20, "local memory reservation update failed");
+        }
     }
 }
 
