@@ -1058,10 +1058,15 @@ impl Call {
     }
 
     /// The provider's cleanup, now or when the operation under way returns.
-    /// Once only: `release` takes the call out of `CALLS` first.
+    /// Once only: a failed call can be cleaned up while still in `CALLS`
+    /// (`complete_call`), and a title reusing the block in `XAsyncBegin` may
+    /// release it again.
     fn cleanup(&self, block: *mut AsyncBlock) {
         let now = {
             let mut busy = lock(&self.busy);
+            if busy.1 {
+                return;
+            }
             busy.1 = true;
             busy.0 == 0
         };
@@ -1244,10 +1249,6 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if result == E_PENDING {
         return;
     }
-    // Read before publishing: once the status is set, the title may free
-    // the block.
-    // SAFETY: a block in flight is valid.
-    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let publish = || {
         let (status, size) = words(block);
         size.store(required_size, Ordering::Release);
@@ -1259,6 +1260,11 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     if done.is_some() {
         return;
     }
+    // Read before publishing: once the status is set, the title may free
+    // the block (after `done.is_some()`, so late completions after cancel
+    // never touch a freed block).
+    // SAFETY: a block in flight is valid.
+    let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     if result < 0 || required_size == 0 {
         // Record the result before cleanup, so a second completion is
         // refused and waiters get the result while cleanup still runs.
@@ -1269,9 +1275,12 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         drop(done);
         // Now, or when a `DoWork` or `Cancel` under way returns (44dfab53).
         call.cleanup(block);
+        // Leave a new call begun on the reused block alone.
         let mut calls = lock(&CALLS);
-        publish();
-        calls.remove(&(block as usize));
+        if calls.get(&(block as usize)).is_some_and(|c| std::ptr::eq(&**c, call)) {
+            publish();
+            calls.remove(&(block as usize));
+        }
     } else {
         publish();
         *done = Some(result);

@@ -537,8 +537,9 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                 }
                 moved = true;
             }
+            // Unregister before releasing the lock so a concurrent enqueue does
+            // not see the line still listed and leave its work unqueued.
             if held.is_empty() {
-                drop(held);
                 unregister(&line);
             }
         }

@@ -390,6 +390,11 @@ impl PageEpochs {
     }
 
     fn collect_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.collect_after(first, last, 0)
+    }
+
+    /// Collects only writes strictly newer than `since` so clean ranges need no allocation.
+    fn collect_after(&self, first: usize, last: usize, since: u64) -> Vec<(usize, u64)> {
         use std::sync::atomic::Ordering::Acquire;
         if first >= last || last > Self::MAX_PAGES {
             return Vec::new();
@@ -409,7 +414,7 @@ impl PageEpochs {
             // SAFETY: non-null and permanently allocated.
             let leaf = unsafe { &*leaf_ptr };
             let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
-            return if w != 0 { vec![(first, w)] } else { Vec::new() };
+            return if w > since { vec![(first, w)] } else { Vec::new() };
         }
         let mut out = Vec::new();
         let mut page = first;
@@ -435,7 +440,7 @@ impl PageEpochs {
                 let leaf = unsafe { &*leaf_ptr };
                 while page < l1_end {
                     let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
-                    if w != 0 {
+                    if w > since {
                         out.push((page, w));
                     }
                     page += 1;

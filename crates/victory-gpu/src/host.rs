@@ -1506,6 +1506,32 @@ fn vram_budget_cap() -> Option<u64> {
     })
 }
 
+/// Cards whose system budget is under this get [`small_card_headroom`] taken off it.
+const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+
+/// What a small card's budget is planned under (`VICTORY_SMALL_CARD_HEADROOM_MB`,
+/// 512 by default, 0 off, max 2048) to leave room for driver/DLSS/swapchain.
+fn small_card_headroom() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_SMALL_CARD_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(512)
+            .min(2048)
+    }) << 20
+}
+
+fn planned_budget(system: u64, cap: Option<u64>, headroom: u64) -> u64 {
+    if let Some(cap) = cap {
+        return system.min(cap);
+    }
+    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system.saturating_sub(headroom).max(2048 << 20).min(system)
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -18091,8 +18117,18 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // (`VICTORY_VRAM_BUDGET_MB`: explicit cap; otherwise small cards plan under their budget)
+        let budget = planned_budget(own.Budget, vram_budget_cap(), small_card_headroom());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if budget < own.Budget && vram_budget_cap().is_none() {
+            SAID.call_once(|| {
+                tracing::info!(
+                    system_mb = own.Budget >> 20,
+                    planned_mb = budget >> 20,
+                    "small card: planned under the system's budget (VICTORY_SMALL_CARD_HEADROOM_MB=0 turns it off)"
+                );
+            });
+        }
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 

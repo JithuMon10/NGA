@@ -1244,6 +1244,10 @@ impl Pages {
         REUSING.call_once(|| {
             tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
         });
+        // From here on numbers come from the free runs only: those never
+        // given, from `next_page` up, count as free there, and a later
+        // `take` that fit in order gave one of them a second time.
+        self.next_page = PAGE_LIMIT;
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
         free_run(used, len)
@@ -2633,7 +2637,6 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
     // will be then.
     {
         let _busy = Busy::begin();
-        let _changing = victory_gpu::title_memory_remapping();
         let physical = physical();
         if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
             tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
@@ -3867,8 +3870,36 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// How the title is told what it uses (`VICTORY_TITLE_MEMORY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleMemory {
+    /// Unset: the process's commit, held to 85 % of the title's limit.
+    Kept,
+    /// `process`: the process's commit as it is.
+    Process,
+}
+
+/// `VICTORY_TITLE_MEMORY`, read once.
+fn title_memory_mode() -> TitleMemory {
+    static MODE: std::sync::OnceLock<TitleMemory> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TITLE_MEMORY").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Ok("process") => TitleMemory::Process,
+        _ => TitleMemory::Kept,
+    })
+}
+
+/// What the title is told it uses: our process's commit held to 85 % of the
+/// title's limit unless `VICTORY_TITLE_MEMORY=process`, so host-side copies and
+/// caches never make the title think it hit its own memory cap.
+fn title_used(process_commit: usize, limit: usize, mode: TitleMemory) -> usize {
+    match mode {
+        TitleMemory::Process => process_commit,
+        TitleMemory::Kept => process_commit.min(limit / 100 * 85),
+    }
+}
+
 /// The title's memory limit (its budget less what it handed the system)
-/// and our process's commit as what it uses.
+/// and our process's commit as what it uses (capped unless opted out).
 fn title_memory() -> (usize, usize) {
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
@@ -3878,7 +3909,7 @@ fn title_memory() -> (usize, usize) {
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let limit = gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed);
-    (limit, counters.PagefileUsage)
+    (limit, title_used(counters.PagefileUsage, limit, title_memory_mode()))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit

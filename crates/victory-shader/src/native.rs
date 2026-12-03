@@ -627,6 +627,9 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     if u32_at(meta, 4)? as usize + head != meta.len() {
         return Err(Malformed("loose metadata size disagrees"));
     }
+    if meta.len() < from {
+        return Err(Malformed("loose metadata shorter than its head"));
+    }
     let (layout, used) = records(meta, from)?;
     Ok(LooseMetadata {
         version,
@@ -648,9 +651,9 @@ pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>,
     if packet.len() != 0x1c {
         return Err(Malformed("loose pipeline registers of an unknown size"));
     }
-    let threads: u32 = (0..3)
-        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from))
-        .product::<Result<u32, _>>()?;
+    let threads: u64 = (0..3)
+        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u64::from))
+        .product::<Result<u64, _>>()?;
     if threads == 0 || threads > 1024 || u32_at(packet, PACKET_RSRC2)? == 0 {
         return Err(Malformed("loose pipeline registers without a thread group"));
     }

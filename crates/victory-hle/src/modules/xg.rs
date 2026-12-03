@@ -160,7 +160,7 @@ pub extern "system" fn XGCreateTextureComputer(
 fn create(desc: ResourceDesc, tiled: bool, out: *mut This) -> HRESULT {
     let _lock = Exclusive::hold();
     initialize();
-    let Some(texture) = texture(&desc) else {
+    let Some(texture) = texture(&desc).or_else(|| unknown_format(&desc)) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
@@ -184,6 +184,20 @@ fn create(desc: ResourceDesc, tiled: bool, out: *mut This) -> HRESULT {
     // SAFETY: the caller checked it is non-null.
     unsafe { out.write(Box::into_raw(computer)) };
     S_OK
+}
+
+/// `DXGI_FORMAT_UNKNOWN` and `DXGI_FORMAT_R8_UNORM`.
+const FORMAT_UNKNOWN: u32 = 0;
+const FORMAT_R8_UNORM: u32 = 61;
+
+/// A computer for a description without a format, laid out as one byte per element.
+fn unknown_format(desc: &ResourceDesc) -> Option<Texture> {
+    if desc.format != FORMAT_UNKNOWN {
+        return None;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?desc, "texture computer for a description without a format: one byte per element"));
+    texture(&ResourceDesc { format: FORMAT_R8_UNORM, ..*desc })
 }
 
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
@@ -1899,10 +1913,36 @@ mod tests {
     #[test]
     fn bad_descriptions_fail() {
         let mut c = std::ptr::null_mut();
-        let bad = desc(256, 256, 1, 0, 0x10a);
-        assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
+        // (`FORMAT_UNKNOWN` is handled by `unknown_format`.)
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert_eq!(module().exports.len(), 20);
+    }
+
+    #[test]
+    fn a_description_without_a_format_still_gets_a_computer() {
+        let d = ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: FORMAT_UNKNOWN,
+            samples: 1,
+            quality: 0,
+            layout: 0x10a,
+            flags: 0x30_0000,
+        };
+        let c = create(&d);
+        type Tiling = extern "system" fn(This, *mut u32, *mut PackedMips, *mut [u32; 3], *mut u32, u32, *mut SubresourceTiling) -> HRESULT;
+        let tiling: Tiling = slot(c, 10);
+        let (mut tiles, mut shape, mut n) = (0, [0; 3], 1);
+        let mut packed = PackedMips { standard: 0, packed: 0, tiles: 0, start: 0 };
+        let mut sub = SubresourceTiling { width: 0, height: 0, depth: 0, start: 0 };
+        assert_eq!(tiling(c, &mut tiles, &mut packed, &mut shape, &mut n, 0, &mut sub), S_OK);
+        assert!(tiles >= 1, "{tiles}");
+        let release: extern "system" fn(This) -> u32 = slot(c, 1);
+        assert_eq!(release(c), 0);
     }
 }
