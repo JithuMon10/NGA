@@ -1178,6 +1178,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     pieces.sort_unstable();
     pieces.dedup();
+    let gap = ahead_gap();
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -1185,7 +1186,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -1212,7 +1213,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     j.ahead = ahead;
 }
 
-/// `VICTORY_ASK_FIRST=1` (off by default; with [`once`]): a submission's one
+/// `VICTORY_ASK_FIRST=0` turns off (with [`once`]): a submission's one
 /// asking is begun as soon as the submission has the lock, on a thread kept
 /// for it ([`ask_first`]), beside the planning of the steps done on the card
 /// and the look at the flights in the air; the submission waits for it where
@@ -1234,7 +1235,13 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// asked there.
 pub(crate) fn first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        first_enabled(crate::host::refresh_elision_enabled(), once(), std::env::var_os("VICTORY_ASK_FIRST").as_deref())
+    })
+}
+
+fn first_enabled(refresh_elide: bool, once: bool, setting: Option<&std::ffi::OsStr>) -> bool {
+    refresh_elide && once && setting != Some(std::ffi::OsStr::new("0"))
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
@@ -4888,6 +4895,17 @@ mod tests {
         let pieces = [(0, 1), (1 + gap_pages(12 * 1024), 2 + gap_pages(12 * 1024))];
         assert_eq!(ahead_runs(&pieces, old).len(), 2);
         assert_eq!(ahead_runs(&pieces, wider).len(), 1);
+    }
+
+    #[test]
+    fn early_submission_asking_respects_both_switches() {
+        use std::ffi::OsStr;
+
+        assert!(first_enabled(true, true, None));
+        assert!(first_enabled(true, true, Some(OsStr::new("1"))));
+        assert!(!first_enabled(true, true, Some(OsStr::new("0"))));
+        assert!(!first_enabled(false, true, Some(OsStr::new("1"))));
+        assert!(!first_enabled(true, false, None));
     }
 
     #[test]
