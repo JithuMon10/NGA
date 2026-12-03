@@ -235,6 +235,9 @@ pub(crate) struct Play {
     /// The Series S profile (1280x720 inside: faster, softer).
     #[arg(long)]
     series_s: bool,
+    /// Force the Series X profile even on <= 9 GiB VRAM adapters.
+    #[arg(long, conflicts_with = "series_s")]
+    series_x: bool,
     /// 1440: output and scene 2560x1440; 1080to1440: scene 1920x1080
     /// upscaled by the title; 4k: the stock 3840x2160 output.
     #[arg(long, default_value = "1440", value_parser = RESOLUTIONS)]
@@ -547,6 +550,56 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
             k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
         .collect()
+}
+
+/// Returns true when the largest hardware DXGI adapter has <= 9 GiB of dedicated VRAM.
+#[cfg(windows)]
+fn compact_vram_adapter() -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    const COMPACT_VRAM_MAX: u64 = 9 * (1u64 << 30);
+    // SAFETY: read-only DXGI factory and adapter descriptor enumeration.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return false;
+    };
+    let mut best_vram = 0u64;
+    let mut i = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+        i += 1;
+        if let Ok(desc) = unsafe { adapter.GetDesc1() }
+            && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+        {
+            best_vram = best_vram.max(desc.DedicatedVideoMemory as u64);
+        }
+    }
+    best_vram != 0 && best_vram <= COMPACT_VRAM_MAX
+}
+
+#[cfg(not(windows))]
+fn compact_vram_adapter() -> bool {
+    false
+}
+
+/// Automatically selects compact `Series S` defaults on <= 9 GiB VRAM GPUs unless overridden.
+fn apply_compact_gpu_defaults(o: &mut Play, menu: &[(String, String)], compact_vram: bool) -> bool {
+    if std::env::var_os("NGA_AUTO_SERIES_S").is_some_and(|v| v == "0") {
+        return false;
+    }
+    if !compact_vram || o.series_s || o.series_x {
+        return false;
+    }
+    let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    if saved("VICTORY_MENU_CONSOLE").is_some() {
+        return false;
+    }
+    o.series_s = true;
+    if saved("VICTORY_MENU_DLSS").is_none() && o.dlss == "quality" {
+        o.dlss = "balanced".to_owned();
+    }
+    println!("compact <= 9 GiB VRAM adapter detected; defaulting to Series S + RT off + DLSS balanced (pass --series-x to override)");
+    true
 }
 
 /// The settings of a start and whether it is the Series S profile: the
@@ -1388,6 +1441,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    let mut o_owned = o.clone();
+    let auto_compact = apply_compact_gpu_defaults(&mut o_owned, &menu, compact_vram_adapter());
+    let o = &o_owned;
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
     let uses_pc_fsr = planned.get("VICTORY_PC_FSR").is_some_and(|v| v == "1");
@@ -1396,6 +1452,12 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     let streamline = streamline_dir(&here);
     let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    if auto_compact
+        && !s.contains_key("VICTORY_BVH_BUILDER")
+        && !menu.iter().any(|(k, _)| k == "VICTORY_BVH_BUILDER")
+    {
+        s.insert("VICTORY_BVH_BUILDER".to_owned(), "0".to_owned());
+    }
     let no_dlss_note = s.remove(NO_DLSS_NOTE).unwrap_or_default();
     // Mouse and keyboard (F1, MOUSE AND KEYBOARD; ItsMK1/VIctory-MnK-patches, GPL-3.0): the
     // bindings in `bindings.ini` here, written with the defaults the first time; a
@@ -1754,6 +1816,7 @@ mod tests {
         Play {
             exe: None,
             series_s: false,
+            series_x: false,
             res: "1440".to_owned(),
             dlss: "quality".to_owned(),
             framegen: None,
@@ -1910,6 +1973,24 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn compact_vram_defaults_to_series_s_unless_overridden() {
+        let mut auto = options();
+        assert!(apply_compact_gpu_defaults(&mut auto, &[], true));
+        assert!(auto.series_s);
+        assert_eq!(auto.dlss, "balanced");
+
+        let mut forced_x = options();
+        forced_x.series_x = true;
+        assert!(!apply_compact_gpu_defaults(&mut forced_x, &[], true));
+        assert!(!forced_x.series_s);
+
+        let mut saved_x = options();
+        let menu = vec![("VICTORY_MENU_CONSOLE".to_owned(), "series-x".to_owned())];
+        assert!(!apply_compact_gpu_defaults(&mut saved_x, &menu, true));
+        assert!(!saved_x.series_s);
     }
 
     #[test]
