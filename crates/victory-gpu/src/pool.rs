@@ -50,7 +50,8 @@ static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
-    let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
+    let relief = crate::governor::pressure_relief();
+    let limit = if host_low || relief { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();

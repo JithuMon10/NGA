@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
+use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, IDXGIAdapter3};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const MIB: u64 = 1 << 20;
@@ -189,6 +189,8 @@ impl State {
 static STATE: Mutex<State> = Mutex::new(State { tier: Tier::Normal, entered_ms: 0 });
 static CURRENT_TIER: AtomicU8 = AtomicU8::new(0);
 static LOCAL_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LAST_RESERVATION: AtomicU64 = AtomicU64::new(u64::MAX);
+static WATERMARK: AtomicU8 = AtomicU8::new(0);
 static DLSS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FG_ACTIVE: AtomicBool = AtomicBool::new(false);
 static OBSERVED_DLSS_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -277,6 +279,7 @@ pub(crate) fn init_adapter(adapter: &IDXGIAdapter3, local_budget: Option<u64>) {
         DxgiBudgetWatch { adapter: adapter.clone(), event, cookie }
     };
     *BUDGET_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
+    set_reservation(local_budget.unwrap_or(LOCAL_BUDGET.load(Relaxed)));
     tracing::info!(
         enabled = enabled(),
         compact = compact_defaults(),
@@ -336,12 +339,57 @@ fn poll_budget_event() -> bool {
     signaled
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Watermark {
+    Below = 0,
+    Low = 1,
+    High = 2,
+    Emergency = 3,
+}
+
+fn watermark_for_pct(pct: u64) -> Watermark {
+    match pct {
+        95.. => Watermark::Emergency,
+        91..=94 => Watermark::High,
+        85..=90 => Watermark::Low,
+        _ => Watermark::Below,
+    }
+}
+
+fn reservation_target(budget: u64) -> u64 {
+    ((u128::from(budget) * 90 / 100).min(u128::from(budget.saturating_sub(256 * MIB)))) as u64
+}
+
+fn set_reservation(budget: u64) {
+    if !enabled() || budget == 0 {
+        return;
+    }
+    let target = reservation_target(budget);
+    if LAST_RESERVATION.load(Relaxed) == target {
+        return;
+    }
+    let guard = BUDGET_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(watch) = guard.as_ref() else { return };
+    // SAFETY: the adapter is retained by the active budget watch.
+    match unsafe { watch.adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, target) } {
+        Ok(()) => { LAST_RESERVATION.store(target, Relaxed); }
+        Err(error) => tracing::warn!(%error, reservation_mb = target >> 20, "local memory reservation update failed"),
+    }
+}
+
+pub(crate) fn pressure_relief() -> bool {
+    enabled()
+        && (WATERMARK.load(Relaxed) >= Watermark::Low as u8
+            || CURRENT_TIER.load(Relaxed) >= Tier::Elevated as u8)
+}
+
 /// Samples current DXGI + host commit health and updates the governor tier.
 pub(crate) fn tick(memory: Option<[u64; 4]>, now_ms: u64) {
     if !enabled() {
         return;
     }
-    let _budget_event = poll_budget_event();
+    let budget_event = poll_budget_event();
     let Some([budget, used, ..]) = memory else {
         return;
     };
@@ -358,6 +406,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>, now_ms: u64) {
         feature_reserve: feature_reserve_bytes(),
         now_ms,
     };
+    let watermark = watermark_for_pct(sample.effective_vram_pct());
+    WATERMARK.store(watermark as u8, Relaxed);
     let transition = {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
         st.update(sample)
@@ -375,6 +425,9 @@ pub(crate) fn tick(memory: Option<[u64; 4]>, now_ms: u64) {
             budget_events = BUDGET_CHANGED_EVENTS.load(Relaxed),
             "residency governor tier changed"
         );
+    }
+    if budget_event || transition.is_some() || LAST_RESERVATION.load(Relaxed) == u64::MAX {
+        set_reservation(budget);
     }
 }
 
@@ -459,6 +512,16 @@ mod tests {
         assert_eq!(Policy::for_tier(Tier::Normal).window_idle_ms, 10_000);
         assert_eq!(Policy::for_tier(Tier::Elevated).window_idle_ms, 7_500);
         assert_eq!(Policy::for_tier(Tier::Critical).window_idle_ms, 5_000);
+    }
+
+    #[test]
+    fn watermark_and_reservation_boundaries_are_conservative() {
+        assert_eq!(watermark_for_pct(84), Watermark::Below);
+        assert_eq!(watermark_for_pct(85), Watermark::Low);
+        assert_eq!(watermark_for_pct(91), Watermark::High);
+        assert_eq!(watermark_for_pct(95), Watermark::Emergency);
+        assert_eq!(reservation_target(8 * GIB), (8 * GIB * 90 / 100).min(8 * GIB - 256 * MIB));
+        assert_eq!(reservation_target(128 * MIB), 0);
     }
 
     #[test]

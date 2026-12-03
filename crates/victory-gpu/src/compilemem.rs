@@ -49,6 +49,10 @@ use crate::memguard::{Figures, Floors, Verdict};
 
 const MB: u64 = 1 << 20;
 
+fn governor_low_ram_throttle(figures: Option<Figures>, running: usize, enabled: bool) -> bool {
+    enabled && running > 0 && figures.is_some_and(|f| f.free_physical < 1_536 * MB)
+}
+
 /// What a compile is expected to take before any is measured.
 pub(crate) const FIRST_GUESS: u64 = 1 << 30;
 /// The learned figure stays between these.
@@ -159,11 +163,16 @@ impl State {
         gated: bool,
         just_failed: bool,
     ) -> (Verdict, u64) {
+        let governor_low_ram = gated
+            && governor_low_ram_throttle(figures, self.running.len(), crate::governor::enabled());
         let mut verdict = if gated {
             admit(figures, floors, self.running.len(), self.estimator.expected(), just_failed)
         } else {
             Verdict::Allow
         };
+        if governor_low_ram && verdict != Verdict::Commit {
+            verdict = Verdict::Throttle;
+        }
         // Short of free physical memory (a soft floor): compiles go one at a
         // time, never refused for that alone.
         if verdict == Verdict::Throttle && self.running.is_empty() {
@@ -433,6 +442,14 @@ mod tests {
         assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
         // Commit is the hard limit.
         assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
+    }
+
+    #[test]
+    fn governor_limits_low_physical_memory_to_one_compile() {
+        assert!(governor_low_ram_throttle(figures(1_535 * MB, 40 * GB), 1, true));
+        assert!(!governor_low_ram_throttle(figures(1_536 * MB, 40 * GB), 1, true));
+        assert!(!governor_low_ram_throttle(figures(1_000 * MB, 40 * GB), 0, true));
+        assert!(!governor_low_ram_throttle(figures(1_000 * MB, 40 * GB), 1, false));
     }
 
     #[test]

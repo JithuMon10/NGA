@@ -3455,7 +3455,14 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
-    let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
+    let (mut idle_ms, mut most, mut unmapped_only) = idle_sweep_policy(host_idle, card_rule);
+    if crate::governor::pressure_relief() {
+        idle_ms = idle_ms.min(7_500);
+        if let Some([budget, ..]) = memory {
+            most = most.min((budget / 100 * 58).max(1));
+        }
+        unmapped_only = false;
+    }
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
     let gov_soft = crate::governor::enabled()
