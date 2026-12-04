@@ -1708,6 +1708,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn face_relocation_runs_by_default_and_can_be_rolled_back() {
+        assert_eq!(leave_out_for_face_relocation("first,second", true), "second");
+        assert_eq!(leave_out_for_face_relocation("first,second", false), "first,second");
+        assert_eq!(leave_out_for_face_relocation("first", true), "");
+    }
+
+    #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
         let cache = std::env::temp_dir().join(format!("victory-clear-shaders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
