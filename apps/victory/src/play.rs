@@ -732,7 +732,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
                 .ok()
                 .map(|value| value != "0")
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     if let Some(leave_out) = s.get_mut("VICTORY_LEAVE_OUT") {
         *leave_out = leave_out_for_face_relocation(leave_out, relocation);
     }
@@ -763,7 +763,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 }
 
 fn leave_out_for_face_relocation(value: &str, enabled: bool) -> String {
-    // The first default entry is the relocation pass; `VICTORY_FACE_RELOCATION=0` restores it.
+    // The first default entry is the relocation pass; `VICTORY_FACE_RELOCATION=1` enables it.
     if enabled {
         value.split_once(',').map_or_else(String::new, |(_, rest)| rest.to_owned())
     } else {
@@ -1708,9 +1708,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn face_relocation_runs_by_default_and_can_be_rolled_back() {
-        assert_eq!(leave_out_for_face_relocation("first,second", true), "second");
+    fn face_relocation_can_be_enabled_and_rolled_back() {
         assert_eq!(leave_out_for_face_relocation("first,second", false), "first,second");
+        assert_eq!(leave_out_for_face_relocation("first,second", true), "second");
         assert_eq!(leave_out_for_face_relocation("first", true), "");
     }
 
@@ -1988,11 +1988,13 @@ mod tests {
     #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
-        let (s, series_s) = settings(&options(), &[], Some(dir));
+        let mut start_options = options();
+        start_options.more.push("VICTORY_FACE_RELOCATION=0".to_owned());
+        let (s, series_s) = settings(&start_options, &[], Some(dir));
         assert!(!series_s);
         for (k, v) in SETTINGS {
             if *k == "VICTORY_LEAVE_OUT" {
-                assert_eq!(s.get(*k).map(|value| value.split(',').count()), Some(1));
+                assert_eq!(s.get(*k).map(|value| value.split(',').count()), Some(2));
             } else {
                 assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
             }
