@@ -714,6 +714,28 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    let relocation = o
+        .more
+        .iter()
+        .rev()
+        .filter_map(|entry| entry.split_once('='))
+        .find(|(key, _)| key.trim() == "VICTORY_FACE_RELOCATION")
+        .map(|(_, value)| value.trim() != "0")
+        .or_else(|| {
+            menu.iter()
+                .rev()
+                .find(|(key, _)| key == "VICTORY_FACE_RELOCATION")
+                .map(|(_, value)| value != "0")
+        })
+        .or_else(|| {
+            std::env::var("VICTORY_FACE_RELOCATION")
+                .ok()
+                .map(|value| value != "0")
+        })
+        .unwrap_or(true);
+    if let Some(leave_out) = s.get_mut("VICTORY_LEAVE_OUT") {
+        *leave_out = leave_out_for_face_relocation(leave_out, relocation);
+    }
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -738,6 +760,15 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     (s, series_s)
+}
+
+fn leave_out_for_face_relocation(value: &str, enabled: bool) -> String {
+    // The first default entry is the relocation pass; `VICTORY_FACE_RELOCATION=0` restores it.
+    if enabled {
+        value.split_once(',').map_or_else(String::new, |(_, rest)| rest.to_owned())
+    } else {
+        value.to_owned()
+    }
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1953,7 +1984,11 @@ mod tests {
         let (s, series_s) = settings(&options(), &[], Some(dir));
         assert!(!series_s);
         for (k, v) in SETTINGS {
-            assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
+            if *k == "VICTORY_LEAVE_OUT" {
+                assert_eq!(s.get(*k).map(|value| value.split(',').count()), Some(1));
+            } else {
+                assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
+            }
         }
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get("VICTORY_NATIVE_1440P"), Some("1"));
