@@ -1,5 +1,13 @@
 ﻿# Project NGA (RTX 5060 Custom Scarlett D3D12.X Runtime)
 
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=28&duration=3200&pause=850&color=58A6FF&center=true&vCenter=true&repeat=true&width=920&height=92&lines=Native+x86-64+execution.;Console+graphics%2C+translated+for+Windows.;D3D12.X+to+Direct3D+12.;Measure.+Improve.+Repeat." alt="Animated overview: native execution, graphics translation, and careful iteration" />
+</p>
+
+<p align="center"><strong>A native Windows compatibility runtime for console graphics workloads</strong><br />CPU execution stays native while graphics commands and shaders are translated for the host.</p>
+
+<p align="center"><code>Native execution</code> &nbsp;·&nbsp; <code>D3D12 translation</code> &nbsp;·&nbsp; <code>Shader compilation</code> &nbsp;·&nbsp; <code>Measured iteration</code></p>
+
 > **Engineering Roadmap:** See [BLUEPRINT.md](BLUEPRINT.md) for the full introduction, target hardware goals, measured profiling telemetry, and 5-phase optimization plan.  
 > **Toolchain Setup:** Run [setup-toolchain.ps1](setup-toolchain.ps1) to install MSVC C++ Build Tools + Windows SDK before running `cargo build --release -p victory`.
 
