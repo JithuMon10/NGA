@@ -71,7 +71,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `VICTORY_HDR_CLAMP=0`, `VICTORY_SAMPLED_MARKS=1` or `VICTORY_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 47] = [
+const KEYED: [&str; 50] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -119,6 +119,9 @@ const KEYED: [&str; 47] = [
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
     "VICTORY_VMEM_ALIGN4",
+    "VICTORY_LEGACY_FINITE",
+    "VICTORY_MOVREL_WATERFALL",
+    "VICTORY_LICM_CBUF",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -186,6 +189,11 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // (Programs with loop limits of their own are keyed apart, `shader_variant_as`.)
+        let named = victory_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::warn!(programs = ?named, "VICTORY_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
+        }
         // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
         // opt-in; off by default and never active with `VICTORY_BVH_BUILDER=1`).
         // Keyed only when active so default full-traversal caches stay valid.
@@ -402,7 +410,19 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
     };
     let key = variant_key(build(), link.as_ref(), masked);
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
+        // A program with a loop limit of its own (`VICTORY_SHADER_LOOP_LIMIT_OF`) has its own
+        // key, the variant's with the limit; every other program keeps the one it had.
+        // (From Darner.)
+        Some(cache) => match victory_shader::emit::program_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&key);
+                named.update(b"VICTORY_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &key, container, translate),
+        },
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.
@@ -1055,6 +1075,8 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            // Keyed only when set, as above (program_loop_limit: the named programs' own key).
+            "VICTORY_SHADER_LOOP_LIMIT_OF",
             // #2156: keyed only when set, beside the fixed part (`particle_knee`).
             "VICTORY_PARTICLE_KNEE",
             // Hardware ray tracing: keyed only when on, as VICTORY_PORT_CBV.

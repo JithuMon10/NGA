@@ -5418,7 +5418,7 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 /// Whether `at` can be a user-mode object pointer (canonical low half,
 /// 8-byte aligned).
 fn plausible_object(at: usize) -> bool {
-    at >> 47 == 0 && at % align_of::<usize>() == 0
+    at >> 47 == 0 && at.is_multiple_of(align_of::<usize>())
 }
 
 // Keep the nonblocking remap guard through detachment, but not through staging cleanup.

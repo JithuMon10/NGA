@@ -82,10 +82,20 @@ pub const BARRIERS: u32 = 256;
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// The passes that run when nothing says which: every one, [`WIDE`] too
+/// (2026-12-02: -0.25 ms of an RTX 2080 Ti's replayed frame; `447` leaves it out).
+/// (From Darner de329bf.)
+pub const DEFAULT: u32 = ALL;
+
+/// `VICTORY_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
+/// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
+/// indices, 2 also descriptor handles, 0 neither. On an RTX 2080 Ti (boat scene, 2026-12-02)
+/// 1 took 2.8 ms of the card's frame: the lighting gathers' ray march read 125 rows each step.
+/// Keyed by the shader cache. (From Darner.)
+fn licm_cbuf() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_LICM_CBUF").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -744,6 +754,71 @@ impl Module {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// Whether `v` is taken as a number and no infinity: [`Self::bounded`], or (
+    /// `VICTORY_LEGACY_FINITE` bits) a value read from a constant buffer (1), a texture (2) or
+    /// a buffer (4), with 8 the sums, products, selects, minima and maxima of such values
+    /// (an overflow to infinity is taken not to happen), and with 16 a loop's phi of them.
+    /// Only the legacy multiply asks: it differs from a plain one where one factor is 0 and
+    /// the other an infinity or no number. (From Darner.)
+    pub(crate) fn assumed_finite(&self, v: V, bits: u32, depth: u32) -> bool {
+        if self.bounded(v, 12).is_some() {
+            return true;
+        }
+        if bits == 0 {
+            return false;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let V::Inst(i) = v else { return false };
+        let of = |x: V| self.assumed_finite(x, bits, depth);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Extract(agg, _) => {
+                let V::Inst(j) = *agg else { return false };
+                let Op::Call(_, args) = &self.insts[j as usize].op else { return false };
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else { return false };
+                match code {
+                    59 => bits & 1 != 0,
+                    60..=66 | 73 => bits & 2 != 0,
+                    68 | 139 => bits & 4 != 0,
+                    _ => false,
+                }
+            }
+            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if bits & 8 != 0 => of(*a) && of(*b),
+            Op::Select(_, a, b) if bits & 8 != 0 => of(*a) && of(*b),
+            // Another lane's copy of a finite value (a lane read moves a value, it makes none).
+            Op::Call(_, args)
+                if matches!(args.first().and_then(|a| self.int_k(*a)), Some((_, 117 | 118 | 122 | 123)))
+                    && args.len() >= 2 =>
+            {
+                of(args[1])
+            }
+            // 16: a phi of such values, taken as one around its own loop (a phi met again
+            // while its incoming values are asked counts as finite; incoming values not yet
+            // added, a back edge lowered later, are not asked).
+            Op::Phi(incoming) if bits & 16 != 0 => {
+                thread_local! {
+                    static ASKED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                if ASKED.with(|a| a.borrow().contains(&i)) {
+                    return true;
+                }
+                ASKED.with(|a| a.borrow_mut().push(i));
+                let all = incoming.iter().all(|x| of(x.0));
+                ASKED.with(|a| a.borrow_mut().retain(|&k| k != i));
+                all
+            }
+            Op::Call(_, args) if bits & 8 != 0 => match self.int_k(*args.first().unwrap_or(&v)) {
+                Some((_, 6 | 7)) => args.get(1).is_some_and(|x| of(*x)),
+                Some((_, 35 | 36)) => args[1..].iter().all(|x| of(*x)),
+                Some((_, 46)) => args[1..].iter().all(|x| of(*x)),
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -2518,7 +2593,20 @@ impl Module {
                 }
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
-                Self::is_speculatable_pure_call(name)
+                if Self::is_speculatable_pure_call(name) {
+                    return true;
+                }
+                // `VICTORY_LICM_CBUF` (1 by default): a constant buffer row at a constant index reads
+                // the same in every lane and cannot fault (the translation's rows lie inside the
+                // buffer it binds), so it may leave a loop from a block that runs conditionally.
+                // At 2, a descriptor handle too: making one reads nothing until it is used (the
+                // use stays where it was). (From Darner.)
+                (licm_cbuf() >= 1
+                    && name.starts_with("cbufferLoadLegacy")
+                    && matches!(&self.insts[i as usize].op, Op::Call(_, args)
+                        if args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())))
+                    || (licm_cbuf() >= 2
+                        && matches!(name, "createHandleFromHeap" | "createHandleFromBinding" | "annotateHandle"))
             }
             // A volatile load reads memory other lanes or groups write: never moved.
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) | Op::VolatileLoad(_) => false,

@@ -1687,6 +1687,18 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Whether `key` is on the early list itself (`VICTORY_EARLY_ALL` aside).
+/// (From Darner ee0136e.)
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The early list's entry for the sample-mask variant of the title pipeline with `key`
+/// ([`super::make::masked_drawn`]).
+pub(crate) fn masked_entry(key: &str) -> String {
+    format!("{key}+mask")
+}
+
 /// The keys of the early list: the pipelines earlier runs drew with.
 pub(crate) fn early_keys() -> HashSet<String> {
     used().clone().unwrap_or_default()

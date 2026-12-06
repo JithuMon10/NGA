@@ -210,6 +210,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn text(
         &mut self,
         x: i32,
@@ -257,6 +258,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn text_right(
         &mut self,
         right_x: i32,

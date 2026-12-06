@@ -1879,7 +1879,7 @@ fn create() -> anyhow::Result<Host> {
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         say_separation_switches();
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1899,7 +1899,9 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
-        })
+        };
+        crate::pool::note_card(host.discrete_nvidia());
+        Ok(host)
     }
 }
 
@@ -4609,6 +4611,9 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// Uploads other lists' texture passes recorded, claimed by this list's
+    /// prelude ahead of its own (`crate::texture::hoist`): held as long.
+    hoisted_uploads: Vec<crate::texture::PreludeUpload>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -4712,6 +4717,7 @@ impl Deferred {
         self.copies.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
+        self.hoisted_uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
@@ -7429,6 +7435,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod heap_order;
 mod frame_log;
 pub(crate) mod awake;
 #[cfg(test)]
@@ -10168,6 +10175,15 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // With thin lists and `VICTORY_THIN_HEAP_ORDER`: the refreshes heap
+        // buffer passes found, once the passes this submission's lists may
+        // have skipped have ended, go in front of its first list's steps,
+        // before anything plans or asks about them (`heap_order`).
+        if let Some(first) = runs.first()
+            && heap_order::on()
+        {
+            heap_order::take_into(first);
+        }
         next("submit: upscaling bookkeeping");
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -10405,7 +10421,18 @@ impl Host {
         next("submit: the lists' steps");
         batch.forwards = place::forwards(&air, runs);
         let mut pending_preludes: Vec<(usize, PreludeJob)> = Vec::new();
+        // With thin lists and `VICTORY_THIN_UPLOAD_ORDER`: the uploads that
+        // texture passes recorded, once the passes this submission's lists
+        // may have read slots of have ended, go on the prelude of its first
+        // title list, ahead of that list's own (`crate::texture::hoist`).
+        let mut hoisted = if crate::texture::hoist::on() { crate::texture::hoist::take() } else { Vec::new() };
+        let first_title_run = usize::from(own.is_some());
         for (run_idx, list) in runs.iter().enumerate() {
+            let mut claimed = Vec::new();
+            if run_idx == first_title_run && !hoisted.is_empty() {
+                batch.flush_copy();
+                claimed = list.claim_hoisted(&mut batch, std::mem::take(&mut hoisted));
+            }
             let prelude_uploads = list.has_prelude_uploads.load(Ordering::Relaxed);
             if prelude_uploads {
                 batch.flush_copy();
@@ -10417,7 +10444,11 @@ impl Host {
                 batch.flush_copy();
             }
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
-            let uploads = list.prelude_uploads(&mut batch);
+            let mut uploads = list.prelude_uploads(&mut batch);
+            if !claimed.is_empty() {
+                claimed.append(&mut uploads);
+                uploads = claimed;
+            }
             if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
@@ -12928,8 +12959,45 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|upload| {
+                let first = upload.finish_refresh();
+                if upload.was_hoisted() {
+                    crate::texture::hoist::own_list(first.is_some());
+                }
+                first.map(|first| (upload, first))
+            })
             .collect()
+    }
+
+    /// At submission, before the list's steps: the uploads texture passes of
+    /// other lists recorded (`crate::texture::hoist::take`), claimed for this
+    /// list's prelude ahead of its own uploads, each with whether it is the
+    /// first upload into its host copy. Their staging buffers are refreshed
+    /// first, and those claimed are held until the list is reset.
+    fn claim_hoisted(
+        &self,
+        batch: &mut Batch,
+        hoisted: Vec<crate::texture::PreludeUpload>,
+    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        for upload in &hoisted {
+            let staging = upload.staging();
+            if batch.texture_due(&staging) {
+                batch.due.push(staging);
+            }
+        }
+        batch.refresh_textures();
+        let total = hoisted.len();
+        let claimed: Vec<_> = hoisted
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect();
+        crate::texture::hoist::claimed(claimed.len(), total - claimed.len());
+        let mut deferred = self.deferred();
+        for (upload, _) in &claimed {
+            upload.note_hoisted();
+            deferred.hoisted_uploads.push(upload.clone());
+        }
+        claimed
     }
 
     /// A copy source owned exclusively by this list until reset after its
@@ -16515,6 +16583,8 @@ impl Meter {
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
+            crate::texture::hoist::line();
+            heap_order::line();
             crate::tiles::status();
             {
                 let [queued, due, away, partly, oldest, again] =

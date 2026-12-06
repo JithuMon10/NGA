@@ -535,6 +535,9 @@ struct Pipeline {
     /// `None` without a pixel shader.
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
+    /// A draw asked for the masked variant (noted for the next run once).
+    #[cfg(windows)]
+    masked_noted: std::sync::atomic::AtomicBool,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -592,17 +595,31 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
         return None;
     }
     let p = pipeline(this);
-    let masked = p
-        .masked
-        .get_or_init(|| {
-            let ps = p.shaders.iter().position(|s| s.stage == "pixel")?;
-            let mut shaders = p.shaders.clone();
-            shaders[ps] = shaders[ps].masked();
-            let graphics = p.host.graphics.as_deref().map(|g| Box::new(g.clone()));
-            Some(Arc::new(make::Pending::new(shaders, graphics)))
-        })
-        .as_ref()?;
+    let masked = p.masked_pending(true)?;
     make::made_or_start(masked)
+}
+
+#[cfg(windows)]
+impl Pipeline {
+    /// The sample-mask variant's pending host pipeline (`None` without a pixel shader). `drawn`:
+    /// asked for by a draw, which notes it for the next run ([`make::masked_drawn`]).
+    /// (From Darner ee0136e.)
+    fn masked_pending(&self, drawn: bool) -> Option<&Arc<make::Pending>> {
+        let masked = self
+            .masked
+            .get_or_init(|| {
+                let ps = self.shaders.iter().position(|s| s.stage == "pixel")?;
+                let mut shaders = self.shaders.clone();
+                shaders[ps] = shaders[ps].masked();
+                let graphics = self.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                Some(Arc::new(make::Pending::new(shaders, graphics)))
+            })
+            .as_ref();
+        if drawn && masked.is_some() && !self.masked_noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            make::masked_drawn(&self.host);
+        }
+        masked
+    }
 }
 
 /// Whether one of the containers of the title pipeline `this` is one `f`
@@ -757,12 +774,21 @@ fn hand_out(
         #[cfg(windows)]
         masked: OnceLock::new(),
         #[cfg(windows)]
+        masked_noted: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
         #[cfg(windows)]
         trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
     });
+    // Drawn under a sample mask in an earlier run: its masked variant is started now too.
+    #[cfg(windows)]
+    if make::masked_wanted(&pipeline.host)
+        && let Some(masked) = pipeline.masked_pending(false)
+    {
+        make::early(masked);
+    }
     #[cfg(windows)]
     let pointer = std::ptr::from_ref(&*pipeline) as usize;
     let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);

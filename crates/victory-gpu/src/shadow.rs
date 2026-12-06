@@ -7326,7 +7326,7 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             say_not_watched(from, to);
         }
-        return self.update_unwatched(from, to, crate::host::refresh_elision_enabled());
+        self.update_unwatched(from, to, crate::host::refresh_elision_enabled())
     }
 
     fn update_unwatched(&self, from: usize, to: usize, elide: bool) -> usize {

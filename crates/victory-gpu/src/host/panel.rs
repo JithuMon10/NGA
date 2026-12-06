@@ -599,10 +599,10 @@ impl Panel {
             self.changed = true;
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            if let Some(pic) = render_stats(&self.rows, &self.history, pct, format, buffers.pitch as usize) {
-                buffers.upload(pic);
-            }
+        if std::mem::take(&mut self.changed)
+            && let Some(pic) = render_stats(&self.rows, &self.history, pct, format, buffers.pitch as usize)
+        {
+            buffers.upload(pic);
         }
         let margin = s(10, pct);
         let x = margin.min(width.saturating_sub(buffers.width));
@@ -665,10 +665,10 @@ impl Notice {
             }
         }
         let Some(buffers) = &mut self.buffers else { return };
-        if !std::mem::replace(&mut self.written, true) {
-            if let Some(pic) = render_notice(&self.lines, self.kind, pct, format, buffers.pitch as usize) {
-                buffers.upload(pic);
-            }
+        if !std::mem::replace(&mut self.written, true)
+            && let Some(pic) = render_notice(&self.lines, self.kind, pct, format, buffers.pitch as usize)
+        {
+            buffers.upload(pic);
         }
         let at = (width.saturating_sub(buffers.width) / 2, s(18, pct));
         buffers.copy(&list.list, back, at, (width, height));

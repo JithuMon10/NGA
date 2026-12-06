@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -63,15 +63,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A busy allocator observes the new limit on its next allocation or tick.
     for textures in [&TEXTURES, &SMALL] {
         if let Ok(mut pool) = textures.try_lock() {
-            pool.reclaim(tick, texture_limit, true);
+            let retired = pool.reclaim(tick, texture_limit, true);
+            drop(pool);
+            drop(retired);
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, staging_limit, true);
+        let retired = pool.reclaim(tick, staging_limit, true);
+        drop(pool);
+        drop(retired);
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
-            pool.reclaim(tick, buffers_limit, true);
+            let retired = pool.reclaim(tick, buffers_limit, true);
+            drop(pool);
+            drop(retired);
         }
     }
     if stats_on() {
@@ -361,7 +367,8 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<(B, u64)>,
     ) -> Option<(Piece, B, bool)> {
-        let (i, start) = match self.cut(len, align, now, ripe)? {
+        let mut retired = Vec::new();
+        let (i, start) = match self.cut(len, align, now, ripe, &mut retired)? {
             Some(found) => found,
             None => {
                 if !self.may_grow(now) {
@@ -374,6 +381,7 @@ impl<B: Clone> Pool<B> {
                 self.add_and_cut(memory, size, ripe.started, len, align)?
             }
         };
+        drop(retired);
         if self.short_ahead(now, ripe) {
             match make() {
                 Some((memory, size)) => {
@@ -386,14 +394,16 @@ impl<B: Clone> Pool<B> {
     }
 
     /// Where a piece of `len` bytes was cut from a block there is: `None`
-    /// if it is never pooled, `Some(None)` if no block has room.
-    fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<Option<(usize, u64)>> {
+    /// if it is never pooled, `Some(None)` if no block has room. The
+    /// caller owns the empty `retired` vector, so it can release the backing
+    /// objects after letting go of the pool lock. (From Darner ff585c0.)
+    fn cut(&mut self, len: u64, align: u64, now: u64, ripe: Ripe, retired: &mut Vec<B>) -> Option<Option<(usize, u64)>> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
             return None;
         }
-        self.rested(now);
+        *retired = self.rested(now);
         let mut found = None;
         // The fullest block with room first ([`fullest_first`]), else the
         // first one with room.
@@ -484,12 +494,14 @@ impl<B: Clone> Pool<B> {
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
-        self.reclaim(now, self.budget.load(Ordering::Relaxed), false);
+    /// blocks past [`SPARE`]. Returns the detached backing objects to be
+    /// dropped with the allocator lock let go. (From Darner ff585c0.)
+    fn rested(&mut self, now: u64) -> Vec<B> {
+        self.reclaim(now, self.budget.load(Ordering::Relaxed), false)
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
+        let mut retired = Vec::new();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
             && ready <= now
@@ -514,11 +526,12 @@ impl<B: Clone> Pool<B> {
                         self.free_bytes -= empty.size;
                         LET_GO[0].fetch_add(1, Ordering::Relaxed);
                         LET_GO[1].fetch_add(empty.size, Ordering::Relaxed);
-                        *block = None;
+                        retired.extend(block.take().map(|b| b.memory));
                     }
                 }
             }
         }
+        retired
     }
 
     #[cfg(any(test, feature = "diagnostics"))]
@@ -669,14 +682,18 @@ fn take_from_with_growth<B: Clone + 'static>(
     mut make: impl FnMut() -> BlockGrowth<B>,
 ) -> Option<(Piece, B, bool)> {
     let first = ripe();
+    // Declared before the guard: early returns also let the lock go first.
+    let mut retired = Vec::new();
     let mut p = lock(pool);
-    let (i, start) = match p.cut(len, align, now(), first)? {
+    let (i, start) = match p.cut(len, align, now(), first, &mut retired)? {
         Some(found) => found,
         None => {
             if !p.may_grow(now()) {
                 return None;
             }
             drop(p);
+            // Return the memory before asking the driver for a new block.
+            drop(std::mem::take(&mut retired));
             let made = make();
             let mark = ripe().started;
             p = lock(pool);
@@ -697,6 +714,7 @@ fn take_from_with_growth<B: Clone + 'static>(
     }
     let taken = p.taken(i, start, len, first);
     drop(p);
+    drop(retired);
     if ahead {
         /// Counts the block as made (or not) even if `make` unwinds.
         struct Making<B: Clone + 'static>(&'static Mutex<Pool<B>>);
@@ -1008,9 +1026,22 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+/// Whether the host's card is a discrete NVIDIA one ([`note_card`]): what
+/// `VICTORY_POOL_SMALL=auto` follows.
+static NVIDIA_CARD: AtomicBool = AtomicBool::new(false);
+
+/// Notes the host's card for [`small_placement`] when the host is made, before
+/// any texture is placed. (From Darner 47ce3bf.)
+pub(crate) fn note_card(discrete_nvidia: bool) {
+    NVIDIA_CARD.store(discrete_nvidia, Ordering::Relaxed);
+}
+
 /// Whether textures of 64 KiB and less are placed at multiples of 4 KiB in
-/// their block, where the host allows it (as before; `VICTORY_POOL_SMALL=0`:
-/// at multiples of 64 KiB, as every other texture).
+/// their block, where the host allows it. `VICTORY_POOL_SMALL=auto` (the
+/// default): with a discrete NVIDIA card, about 2.4 GB less on the card at the
+/// bench and twice as many textures kept while driving; other cards keep 64 KiB
+/// multiples until tested. `1`: on any card; `0`: at multiples of 64 KiB, as
+/// every other texture. (From Darner 47ce3bf.)
 ///
 /// Ported from Belobug/VIctory-Belobug-AMD c278f0d, where 64 KiB multiples
 /// are the default: the two device losses of the night of 2026-11-25 with
@@ -1040,7 +1071,23 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let set = std::env::var("VICTORY_POOL_SMALL").unwrap_or_default();
+        let set = match set.trim() {
+            "" => "auto",
+            v => v,
+        };
+        let on = match set {
+            "0" => false,
+            "auto" => NVIDIA_CARD.load(Ordering::Relaxed),
+            _ => true,
+        };
+        tracing::info!(
+            "small textures at 4 KiB steps: {} (VICTORY_POOL_SMALL={set})",
+            if on { "on" } else { "off" }
+        );
+        on
+    })
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it

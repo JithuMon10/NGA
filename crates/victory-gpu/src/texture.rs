@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod hoist;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1377,7 +1378,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
-    if prelude_uploads() && !baking {
+    // (`VICTORY_THIN_UPLOAD_ORDER` takes it too: an upload a texture pass
+    // records is also claimed by the next submission, [`hoist`].)
+    if (prelude_uploads() || hoist::on()) && !baking {
         if no_wait() && fill_unlocked() {
             let there = match picking {
                 Some(there) if there != u64::MAX => there,
@@ -1386,7 +1389,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize });
+        let hoisted = (hoist::on() && crate::descriptor::IN_TEXTURE_PASS.get())
+            .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let upload = PreludeUpload { staging, copy, on_demand, resource: resource as usize, hoisted };
+        if upload.hoisted.is_some() {
+            hoist::push(upload.clone());
+        }
+        list.defer_prelude_upload(upload);
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1507,6 +1516,9 @@ pub(crate) struct PreludeUpload {
     /// The title's texture, for the check at submission that the host has
     /// not written it since the list was recorded ([`host_written`]).
     resource: usize,
+    /// Recorded by a texture pass and queued for the next submission
+    /// ([`hoist`]): set once a submission claimed it through there.
+    hoisted: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Whether a host copy or resolve has written the title's texture `resource`.
@@ -1525,6 +1537,18 @@ impl PreludeUpload {
     /// The staging buffer, for the submission's check (`Step::Texture`).
     pub(crate) fn staging(&self) -> Arc<Staging> {
         self.staging.clone()
+    }
+
+    /// Claimed by a submission through [`hoist`], ahead of its own list.
+    pub(crate) fn note_hoisted(&self) {
+        if let Some(hoisted) = &self.hoisted {
+            hoisted.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a submission claimed it through [`hoist`].
+    pub(crate) fn was_hoisted(&self) -> bool {
+        self.hoisted.as_ref().is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// On the submitting thread, once the check that refreshes the staging

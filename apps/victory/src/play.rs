@@ -93,11 +93,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("VICTORY_PRELUDE_UPLOADS", "1"),
     ("VICTORY_SHOW_NEW_LATER", "1"),
-    // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
-    // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
-    // The device losses that kept this off are where the switch is read.
-    // Off again (2026-11-28): with it on, trees flashed in and out in play.
-    ("VICTORY_POOL_SMALL", "0"),
+    // Small textures at 4 KiB in blocks of their own with a discrete NVIDIA card: about
+    // 2.4 GB less on the card at the bench, twice as many textures kept while driving.
+    // Other cards keep 64 KiB steps until tested ("1" puts them on any card, "0" off).
+    // (From Darner 47ce3bf.)
+    ("VICTORY_POOL_SMALL", "auto"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
     // Descriptor heaps' records
@@ -762,13 +762,21 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     (s, series_s)
 }
 
+/// The face-relocation compute's hash in `VICTORY_LEAVE_OUT`'s default list
+/// (the first entry). `VICTORY_FACE_RELOCATION=1` runs it by taking that one
+/// entry out; every other entry — and a list that never named it — is kept.
+const FACE_RELOCATION_HASH: &str = "02384a60fda6f2d0";
+
 fn leave_out_for_face_relocation(value: &str, enabled: bool) -> String {
-    // The first default entry is the relocation pass; `VICTORY_FACE_RELOCATION=1` enables it.
-    if enabled {
-        value.split_once(',').map_or_else(String::new, |(_, rest)| rest.to_owned())
-    } else {
-        value.to_owned()
+    if !enabled {
+        return value.to_owned();
     }
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(FACE_RELOCATION_HASH))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1709,9 +1717,17 @@ mod tests {
 
     #[test]
     fn face_relocation_can_be_enabled_and_rolled_back() {
-        assert_eq!(leave_out_for_face_relocation("first,second", false), "first,second");
-        assert_eq!(leave_out_for_face_relocation("first,second", true), "second");
-        assert_eq!(leave_out_for_face_relocation("first", true), "");
+        let both = "02384a60fda6f2d0,731a39171b568298";
+        assert_eq!(leave_out_for_face_relocation(both, false), both);
+        assert_eq!(leave_out_for_face_relocation(both, true), "731a39171b568298");
+        // The relocation hash need not be first, and a list without it keeps
+        // its own entries: enabling the pass never drops another shader.
+        assert_eq!(
+            leave_out_for_face_relocation("731a39171b568298,02384a60fda6f2d0", true),
+            "731a39171b568298"
+        );
+        assert_eq!(leave_out_for_face_relocation("731a39171b568298", true), "731a39171b568298");
+        assert_eq!(leave_out_for_face_relocation("abcdef0123456789", true), "abcdef0123456789");
     }
 
     #[test]

@@ -664,7 +664,7 @@ fn watch_keys() {
                         let fire = held[i] == 0
                             || (repeatable
                                 && held[i] >= REPEAT_DELAY
-                                && (held[i] - REPEAT_DELAY) % REPEAT_EVERY == 0);
+                                && (held[i] - REPEAT_DELAY).is_multiple_of(REPEAT_EVERY));
                         if fire {
                             MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner()).push(MenuKey::Keyboard(vk));
                         }
